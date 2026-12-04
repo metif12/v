@@ -557,6 +557,8 @@ pub fn (mut w Walloc) malloc(size uint) voidptr {
 }
 
 // calloc allocates `size` zeroed bytes. It returns nil when out of memory.
+// The zeroing is a plain byte loop, not a libc `memset`: the freestanding
+// `wasm_bare` build links with `-nostdlib`, where `memset` is unresolved.
 @[unsafe]
 pub fn (mut w Walloc) calloc(size uint) voidptr {
 	unsafe {
@@ -564,7 +566,9 @@ pub fn (mut w Walloc) calloc(size uint) voidptr {
 		if ptr == unsafe { nil } {
 			return unsafe { nil }
 		}
-		C.memset(ptr, 0, size)
+		for i in 0 .. int(size) {
+			(&u8(ptr))[i] = 0
+		}
 		return ptr
 	}
 }
