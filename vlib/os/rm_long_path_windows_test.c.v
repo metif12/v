@@ -4,6 +4,8 @@ fn C.CreateDirectoryW(&u16, voidptr) bool
 fn C.CreateFileW(&u16, u32, u32, voidptr, u32, u32, voidptr) voidptr
 fn C.CloseHandle(voidptr) bool
 fn C.SetFileAttributesW(&u16, u32) bool
+fn C.GetFileAttributesW(&u16) u32
+fn C.DeleteFileW(&u16) bool
 fn C.GetLastError() u32
 fn C.DeviceIoControl(voidptr, u32, voidptr, u32, voidptr, u32, &u32, voidptr) bool
 
@@ -234,4 +236,76 @@ fn test_rm_removes_long_directory_link_through_extended_form() {
 	assert os.read_file(os.join_path(target, 'keep.txt'))! == 'keep'
 	os.rmdir_all(base)!
 	assert !os.is_dir(base)
+}
+
+const long_rm_invalid_file_attributes = u32(0xFFFFFFFF)
+
+// extended_exists_of_test reports whether `path` names an existing entry when
+// spelled with the Win32 extended-length prefix, which resolves past MAX_PATH
+// even when long paths are disabled in the OS.
+fn extended_exists_of_test(path string) bool {
+	w := extended_path_of_test(path).to_wide()
+	defer {
+		unsafe { free(w) }
+	}
+	return C.GetFileAttributesW(w) != long_rm_invalid_file_attributes
+}
+
+// remove_extended_file_of_test deletes the file at `path` spelled with the
+// Win32 extended-length prefix, ignoring failures for best-effort cleanup.
+fn remove_extended_file_of_test(path string) {
+	w := extended_path_of_test(path).to_wide()
+	defer {
+		unsafe { free(w) }
+	}
+	C.DeleteFileW(w)
+}
+
+// test_rm_declines_dot_suffixed_retry_past_max_path covers the extended-length
+// deletion retry for a name the prefix cannot spell identically: ordinary
+// Win32 normalization reads a trailing `report.` as `report`, while the
+// prefixed form keeps the dot literally. With long paths disabled, the plain
+// removal of the overlong dotted path fails, and the retry must be declined:
+// the previous behavior was an error, while the retry would delete the
+// distinct literal `report.` file. The overlong plain `report` path still
+// retries to the same file it names.
+fn test_rm_declines_dot_suffixed_retry_past_max_path() {
+	base := os.join_path(os.vtmp_dir(), 'os_long_dot_${os.getpid()}')
+	os.mkdir_all(base)!
+	// Grow one level at a time through the extended form, because the plain
+	// APIs cannot create entries once the path reaches MAX_PATH while long
+	// paths are disabled in the OS.
+	mut dir := base
+	for _ in 0 .. 5 {
+		dir = os.join_path(dir, 'd'.repeat(50))
+		mk_extended_dir_of_test(dir)
+	}
+	assert dir.len > 260, 'test setup did not reach past MAX_PATH: ${dir.len}'
+	plain := os.join_path(dir, 'report')
+	dotted := plain + '.'
+	assert dotted.len > 260, 'test setup did not reach past MAX_PATH: ${dotted.len}'
+	defer {
+		// Best effort; the assertions below remove the plain file first.
+		remove_extended_file_of_test(dotted)
+		os.rmdir_all(base) or {}
+	}
+	create_extended_file_of_test(plain)
+	create_extended_file_of_test(dotted)
+	if os.exists(plain) {
+		// Long paths are enabled: the plain APIs resolve past MAX_PATH, so
+		// the extended-length retry is never exercised.
+		eprintln('skipping: long paths are enabled, plain APIs resolve past MAX_PATH')
+		return
+	}
+	// Both names exist, but the plain spelling cannot tell them apart:
+	// ordinary Win32 normalization reads `report.` as `report`.
+	if _ := os.rm(dotted) {
+		assert false, 'removing the dotted path past MAX_PATH must fail without deleting either file'
+	}
+	assert extended_exists_of_test(plain), 'plain report must survive the declined dotted retry'
+	assert extended_exists_of_test(dotted), 'literal dotted file must survive the declined dotted retry'
+	// The identity-preserving retry still removes the file the plain path names.
+	os.rm(plain)!
+	assert !extended_exists_of_test(plain)
+	assert extended_exists_of_test(dotted)
 }
