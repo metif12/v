@@ -113,6 +113,35 @@ $if vrace ? {
 		assert false, 'string read race was not reported in 5 attempts'
 	}
 
+	fn vrace_plain_writer(addr &int) {
+		for _ in 0 .. 1000 {
+			vrace_write(addr)
+		}
+	}
+
+	fn test_vrace_plain_read_reports_race() {
+		// The generated read hook wraps plain variable loads; a plain `x := value`
+		// must report the unsynchronised write of the spawned thread. The hook is
+		// a C statement expression, so MSVC builds only get write barriers.
+		$if !msvc {
+			for _ in 0 .. 5 {
+				vrace_reset()
+				mut value := 0
+				t := spawn vrace_plain_writer(&value)
+				time.sleep(20 * time.millisecond)
+				before := vrace_report_count()
+				read := value
+				after := vrace_report_count()
+				t.wait()
+				if after > before {
+					assert read == 0
+					return
+				}
+			}
+			assert false, 'plain read race was not reported in 5 attempts'
+		}
+	}
+
 	fn test_vrace_release_acquire_hides_synchronised_writes() {
 		mut value := 0
 		gate := chan bool{}

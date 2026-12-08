@@ -2,16 +2,18 @@
 
 Tracking issue: https://github.com/vlang/v/issues/33387
 
-`vrace` is an opt-in race detector implemented in V. It is the foundation for
-making `-race` available on platforms without a ThreadSanitizer runtime,
-notably `windows/amd64`. It is **not** wired into `-race` yet.
+`vrace` is a race detector implemented in V. It makes `-race` available on
+platforms without a ThreadSanitizer runtime, notably `windows/amd64`: there,
+`-race` builds use this detector instead of ThreadSanitizer.
 
 ## Status
 
-Phases 1 and part of 2 of the plan in the tracking issue: the runtime and its
-API exist behind `-d vrace`, and the C backend emits a write barrier for each
-V assignment with an addressable left-hand side. Read barriers and the other
-backends are not done yet. Existing `-race` builds are unchanged and still use
+Phases 1, 2 and 4 of the plan in the tracking issue, for the C backend: the
+runtime and its API exist behind `-d vrace` (which `-race` selects on Windows),
+the C backend emits write barriers for assignments with an addressable
+left-hand side and read barriers for identifier loads and string/`Array`
+headers, and synchronization primitives publish happens-before edges. Other
+backends are not instrumented yet. `-race` on Linux and macOS still uses
 ThreadSanitizer.
 
 ## Why a V detector
@@ -52,15 +54,13 @@ program, so one run can find several races.
 
 ## Limits
 
-- The 4096-entry shadow and 1024-entry release tables are direct-mapped:
-  addresses that collide on the index overwrite each other, so history can be
-  lost and a race missed. There is no replacement policy.
+- The shadow table is 2-way set-associative with 16384 entries, and the
+  release table has 1024 direct-mapped entries: enough live addresses still
+  evict each other, so history can be lost and a race missed.
 - At most 64 thread slots are tracked (a larger clock array makes V emit a
-  multi-megabyte stack temporary during global initialisation). Later threads
-  reuse a slot, and an OS thread ID can be reused after a thread exits, which
-  can hide or invent a
-  happens-before edge. This makes the detector unsuitable as a production
-  replacement until slots can be reclaimed safely.
+  multi-megabyte stack temporary during global initialisation). Slots are
+  reclaimed when a spawned thread exits, but a program with more than 64 live
+  threads reuses slots unsafely.
 - Reports and the disable flag are process-wide, not per-thread.
 - Channels, WaitGroup, Mutex/RwMutex and Semaphore now publish/acquire
   V-native happens-before edges, so ordinary handoffs are not reported as
@@ -69,11 +69,14 @@ program, so one run can find several races.
 - The native (assembly) backends do not emit barriers: `-b native` can build a
   `-d vrace` program, but it is not instrumented, so only explicit
   `vrace_*` calls are checked there.
-- Only addresses that V explicitly reports are checked. The C backend currently
-  emits write barriers for simple assignments; reads, compound assignments and
-  non-C backends still need barriers, so some user races remain invisible.
-- The detector is not a drop-in replacement for TSan yet and is not enabled by
-  `-race`.
+- Only addresses that V explicitly reports are checked. The C backend emits
+  write barriers for assignments, compound assignments and statement-position
+  `++`/`--`, and read barriers for identifier loads and string/`Array` headers.
+  Struct field and map value reads, and non-C backends, still need barriers, so
+  some user races remain invisible.
+- The read hook is a C statement expression, so MSVC builds get write barriers
+  only.
+- The detector is not a drop-in replacement for TSan yet.
 
 ## Platform support
 
@@ -90,7 +93,8 @@ No third-party C library is added.
 2. Compiler barriers for the C backend, replacing `-fsanitize=thread` there.
 3. Barriers for the remaining backends.
 4. Switch `-race` to the V runtime on all platforms, update the target
-   checks and diagnostics, and run the race suite in Windows CI.
+   checks and diagnostics, and run the race suite in Windows CI. On Windows
+   this is done; Linux and macOS still use ThreadSanitizer.
 
 ## Testing
 

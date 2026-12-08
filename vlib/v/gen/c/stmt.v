@@ -158,6 +158,13 @@ fn (g &FlatGen) lowered_map_get_lvalue_cast(id flat.NodeId) ?flat.Node {
 
 // gen_expr_lvalue emits expr lvalue output for c.
 fn gen_expr_lvalue(mut g FlatGen, id flat.NodeId) {
+	// Every path here emits an assignment target: a read hook would produce
+	// `(hook, x) = ...`, which is not assignable.
+	old_suppressed := g.vrace_read_suppressed
+	g.vrace_read_suppressed++
+	defer {
+		g.vrace_read_suppressed = old_suppressed
+	}
 	if g.gen_lowered_map_get_postfix_lvalue(id) {
 		return
 	}

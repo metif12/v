@@ -958,18 +958,21 @@ mut:
 	coverage_build_options         string
 	race                           bool
 	vrace                          bool
-	line_directives                bool
-	vlines                         bool
-	line_directive_paths           map[string]string
-	line_directive_fn_start        int
-	coverage_files                 map[string]&CoverageInfo
-	coverage_counter_count         int
-	cache_program_files            map[string]bool
-	incremental_fn_names           map[string]bool
-	str_lits                       []string
-	str_lit_ids                    map[string]int
-	str_lits_shared                bool
-	str_lit_chunk_indexes          []int // body chunk of each literal past str_lits_base_len
+	// vrace_read_suppressed is non-zero while generating an lvalue or another
+	// position where wrapping the expression in a read hook would be invalid.
+	vrace_read_suppressed   int
+	line_directives         bool
+	vlines                  bool
+	line_directive_paths    map[string]string
+	line_directive_fn_start int
+	coverage_files          map[string]&CoverageInfo
+	coverage_counter_count  int
+	cache_program_files     map[string]bool
+	incremental_fn_names    map[string]bool
+	str_lits                []string
+	str_lit_ids             map[string]int
+	str_lits_shared         bool
+	str_lit_chunk_indexes   []int // body chunk of each literal past str_lits_base_len
 	// Worker snapshots inherit this immutable prefix from their parent generator.
 	str_lits_base_len int
 	global_types      map[string]types.Type
@@ -18108,10 +18111,13 @@ fn (mut g FlatGen) gen_nonliteral_expr(id flat.NodeId, node &flat.Node) {
 			is_local := scoped_local || is_current_param
 			if scoped_local {
 				if local_name := g.ordinary_local_cname(node.value, owner) {
-					g.write(local_name)
+					g.write_local_read(id, node, local_name)
 					return
 				}
 			}
+			// Opened only after the early return above, so every path from here
+			// reaches the closing vrace_end_ident_read().
+			ident_hook := g.vrace_begin_ident_read(id, node)
 			current_const_name := if !is_local && !is_current_param
 				&& !g.local_shadows_global(ident_value) {
 				g.current_module_const_ref_name(ident_value) or { '' }
@@ -18171,6 +18177,9 @@ fn (mut g FlatGen) gen_nonliteral_expr(id flat.NodeId, node &flat.Node) {
 				g.write(fn_c_name)
 			} else {
 				g.write(g.cname(ident_value))
+			}
+			if ident_hook {
+				g.vrace_end_ident_read()
 			}
 		}
 		.enum_val {
@@ -18471,6 +18480,15 @@ fn (mut g FlatGen) gen_nonliteral_expr(id flat.NodeId, node &flat.Node) {
 			g.expected_enum = old_expected_enum
 		}
 		.prefix {
+			// The operand of `&` is an lvalue, not a read: wrapping it in a
+			// read hook would take the address of a temporary.
+			old_suppressed := g.vrace_read_suppressed
+			if node.op == .amp {
+				g.vrace_read_suppressed++
+			}
+			defer {
+				g.vrace_read_suppressed = old_suppressed
+			}
 			child_id := g.a.child(node, 0)
 			child := g.a.nodes[int(child_id)]
 			if node.op == .amp && (node.flags & flat.node_flag_retained_reference) != 0 {
@@ -18829,6 +18847,15 @@ fn (mut g FlatGen) gen_nonliteral_expr(id flat.NodeId, node &flat.Node) {
 		.postfix {
 			child_id := g.a.child(node, 0)
 			child := g.a.nodes[int(child_id)]
+			// `x++` is a write to `x`, already hooked where the statement is
+			// generated; wrapping its operand would make `(hook, x)++` invalid.
+			old_suppressed := g.vrace_read_suppressed
+			if node.op in [.inc, .dec] {
+				g.vrace_read_suppressed++
+			}
+			defer {
+				g.vrace_read_suppressed = old_suppressed
+			}
 			if node.op in [.inc, .dec] {
 				if g.gen_checked_integer_postfix(child_id, node.op) {
 					return

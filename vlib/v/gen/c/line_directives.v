@@ -112,7 +112,9 @@ fn (mut g FlatGen) gen_vrace_write(id flat.NodeId) bool {
 		return false
 	}
 	g.write('vrace_write((void*)(&(')
+	g.vrace_read_suppressed++
 	g.gen_expr(id)
+	g.vrace_read_suppressed--
 	g.write(')));')
 	return true
 }
@@ -133,6 +135,96 @@ fn (mut g FlatGen) vrace_read_is_lvalue(node flat.Node) bool {
 		}
 		else { false }
 	}
+}
+
+// vrace_source_is_detector reports whether the current function belongs to the
+// detector runtime, whose own loads must not be instrumented (they would recurse
+// into the shadow table it is reading).
+fn (g &FlatGen) vrace_source_is_detector() bool {
+	f := g.cur_fn_source_file
+	return f.contains('vrace_d_vrace') || f.contains('vrace_windows') || f.contains('vrace_nix')
+}
+
+// vrace_ctype_is_pseudo reports whether a C type string is a V placeholder that
+// the surrounding generator expands itself, like `fn_ptr:bool|void*`.
+fn vrace_ctype_is_pseudo(ctype string) bool {
+	return ctype.starts_with('fn_ptr:') || ctype.contains('|')
+}
+
+// vrace_begin_ident_read opens a read hook around a plain variable load, when
+// `&(name)` is valid C and the name is storage rather than a constant or a
+// function. It writes the prefix; vrace_end_ident_read closes it after the name.
+fn (mut g FlatGen) vrace_begin_ident_read(id flat.NodeId, node flat.Node) bool {
+	if !g.vrace || g.vrace_read_suppressed > 0 || g.vrace_source_is_detector() {
+		return false
+	}
+	// The hook is a C statement expression, which MSVC does not support.
+	if g.ccompiler == 'msvc' {
+		return false
+	}
+	ident_value := node.value_text()
+	// `sizeof(...)` and similar pseudo-idents are not storage.
+	if ident_value.contains_u8(`(`) {
+		return false
+	}
+	// Constants are C literals or macros, not addressable storage.
+	if g.const_ref_name(ident_value).len > 0 {
+		return false
+	}
+	if _ := g.current_module_const_ref_name(ident_value) {
+		return false
+	}
+	typ := g.usable_expr_type(id)
+	if typ is types.FnType || typ is types.ArrayFixed {
+		return false
+	}
+	ctype := g.tc.c_type(typ)
+	if ctype == '' || ctype == 'void' || ctype.contains('[') || vrace_ctype_is_pseudo(ctype) {
+		return false
+	}
+	// `(*({ ... }))` stays an lvalue, so the hook is also valid where the
+	// expression is addressed afterwards: `&(T[]){ ... }`, `&x` lowering, and
+	// so on. The dereference performs the actual load.
+	g.write('(*({ ${ctype}* __vrace_p = &(')
+	return true
+}
+
+// vrace_end_ident_read closes the hook opened by vrace_begin_ident_read.
+fn (mut g FlatGen) vrace_end_ident_read() {
+	g.write('); vrace_readrange((void*)__vrace_p, sizeof(*__vrace_p)); __vrace_p; }))')
+}
+
+// write_local_read writes a scoped local's C name, hooked when possible. An
+// escaped local's C storage is a pointer to the value: the hook reads the
+// pointee and still yields the pointer that the surrounding expression expects.
+fn (mut g FlatGen) write_local_read(id flat.NodeId, node flat.Node, local_name string) {
+	if !g.vrace || g.vrace_read_suppressed > 0 || g.vrace_source_is_detector() {
+		g.write(local_name)
+		return
+	}
+	if g.ccompiler == 'msvc' {
+		g.write(local_name)
+		return
+	}
+	typ := g.usable_expr_type(id)
+	if typ is types.FnType || typ is types.ArrayFixed {
+		g.write(local_name)
+		return
+	}
+	ctype := g.tc.c_type(typ)
+	if ctype == '' || ctype == 'void' || ctype.contains('[') {
+		g.write(local_name)
+		return
+	}
+	// The C storage type is the type of the variable the name refers to,
+	// including the pointer storage of an escaped local.
+	storage_ctype := g.local_storage_c_type(node.value) or { ctype }
+	if storage_ctype == '' || storage_ctype == 'void' || storage_ctype.contains('[')
+		|| vrace_ctype_is_pseudo(storage_ctype) {
+		g.write(local_name)
+		return
+	}
+	g.write('(*({ ${storage_ctype}* __vrace_p = &(${local_name}); vrace_readrange((void*)__vrace_p, sizeof(*__vrace_p)); __vrace_p; }))')
 }
 
 fn (mut g FlatGen) gen_race_string_read(id flat.NodeId) bool {
@@ -160,7 +252,9 @@ fn (mut g FlatGen) gen_race_header_read(id flat.NodeId, c_type string) bool {
 	pointer := g.tmp_name()
 	read_hook := if g.race { '__tsan_read_range' } else { 'vrace_readrange' }
 	g.write('({ const ${c_type}* ${pointer} = &(')
+	g.vrace_read_suppressed++
 	g.gen_expr(id)
+	g.vrace_read_suppressed--
 	g.write('); ${read_hook}((void*)${pointer}, sizeof(*${pointer})); *${pointer}; })')
 	return true
 }
@@ -213,6 +307,13 @@ fn (mut g FlatGen) gen_race_blank_read(rhs_id flat.NodeId) bool {
 	}
 	// The V-native detector takes the same shape of hook as ThreadSanitizer.
 	read_hook := if g.race { '__tsan_read_range' } else { 'vrace_readrange' }
+	// The whole expression is already read by this hook; nested ident hooks
+	// would only double-report it, and some are generated as address operands.
+	old_suppressed := g.vrace_read_suppressed
+	g.vrace_read_suppressed++
+	defer {
+		g.vrace_read_suppressed = old_suppressed
+	}
 	rhs := g.a.nodes[int(rhs_id)]
 	mut typ := *g.usable_expr_type(rhs_id)
 	// The value of a `mut` parameter, also in parentheses, is behind the pointer that C passes.

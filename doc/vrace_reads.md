@@ -12,9 +12,15 @@ Follow-up to #33388 and part of #33387. The runtime and the write hooks are in
   standalone probe with a global `string`, an unsynchronised writer and a
   `take(s)` call reports the race on GCC, and the vrace test suite passes on
   GCC, Clang and MSVC.
-- Remaining reads (scalar loads, struct fields, map values) are not
-  instrumented yet, so a read/write race is only reported if some other
-  access to the same address happens to be hooked.
+- Identifier loads (locals, parameters, globals) are hooked in the C backend:
+  `x` becomes `(*({ T* __vrace_p = &(x); vrace_readrange(...); __vrace_p; }))`.
+  The dereference keeps the hook an lvalue, so contexts that address the
+  expression afterwards (`&(T[]){ ... }` map initialisers, `&x` lowering,
+  `x[i] = ...`) still compile.
+- Still remaining: struct field loads, map values, and reads inside larger
+  expressions for `x++`/`x--`.
+- MSVC has no C statement expressions, so identifier read hooks are emitted
+  only for GCC/Clang; write hooks still work on MSVC.
 - `x++`/`x--` are postfix expressions, not assignments. They are hooked in
   statement position; inside a larger expression they are not, which needs a
   comma wrapper (`(hook, x++)`).
@@ -30,6 +36,9 @@ Follow-up to #33388 and part of #33387. The runtime and the write hooks are in
    does, and never re-emit an expression with side effects.
 4. Keep the hooks out of the detector's own functions (`vrace_*`), or the
    detector instruments itself.
+5. Suppress hooks while generating lvalues: `gen_expr_lvalue`, `vrace_write`
+   targets, the operand of `&`, `x++`/`x--` operands, and the existing header
+   and blank-read hooks. `vrace_read_suppressed` counts the nesting.
 
 ## Known blockers
 
@@ -57,6 +66,12 @@ Follow-up to #33388 and part of #33387. The runtime and the write hooks are in
   whose name started with `vrace_`, including test helpers. The skip now checks
   the detector's own source file instead, and the test passes on GCC, Clang and
   MSVC.
+- A global counter written by a spawned thread and read by main reports
+  `vrace: data race on read ...` both with `-d vrace` and with `-race` on
+  Windows.
+- The whole compiler builds and runs with `-d vrace` (`v -d vrace -gc none
+  -o vrace_self.exe cmd/v`), which exercises the hooks on the standard library
+  and the compiler itself.
 
 ## Test oracle
 
@@ -68,7 +83,8 @@ Follow-up to #33388 and part of #33387. The runtime and the write hooks are in
 
 ## Remaining phases
 
-- Read hooks for the C backend.
+- Field and map-value read hooks, and `x++` in non-statement position.
 - Equivalent hooks for the native and WASM backends.
 - Reclaimable thread slots and a better shadow table.
-- Then the #33387 phase 4 switch of `-race` to this runtime.
+- Optional: use this runtime for `-race` on Linux/macOS too; they still use
+  ThreadSanitizer. `-race` on Windows already uses it (phase 4).
