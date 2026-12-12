@@ -34,6 +34,12 @@ It returns an empty string when the standard input handle is invalid.
 
 See [memory-mapped files](mmap.md) for file mappings and safe use of their byte views.
 
+### File sizes
+
+`os.truncate(path, len)` preserves the first `len` bytes when shrinking an existing file.
+Extending a file preserves its contents and fills the added bytes with zeros.
+Passing its current size leaves its contents unchanged; a missing file returns an error.
+
 ### Path helpers
 
 Windows short-path expansion counts output capacity in UTF-16 characters and reports an
@@ -153,7 +159,9 @@ timestamps, including when the path reaches the target through a symbolic link.
 
 On Windows, `os.rm()` clears a file's read-only attribute for deletion while preserving
 its other attributes. If removal fails, it attempts to restore the original attributes
-and reports the removal error. `os.rmdir_all()` continues after deletion errors and
+and reports the removal error. `os.rmdir()` and `os.rmdir_all()` also remove read-only
+directories on Windows, and leave the attributes as they were when the removal fails.
+`os.rmdir_all()` continues after deletion errors and
 returns the first failure's message and code.
 
 `os.walk()` reports files only, and `os.walk_with_context()` reports directories

@@ -2552,6 +2552,26 @@ fn (mut tc TypeChecker) check_nonliteral_node(id flat.NodeId) {
 		}
 	}
 	node := tc.a.nodes[idx]
+	if node.kind == .paren && node.value in ['__v3_comptime', '__v3_comptime_value'] {
+		// Check every source expression normally, including its call arguments and
+		// generic instances, but do not make compile-time calls runtime dependencies.
+		if node.value == '__v3_comptime_value' && node.children_count == 2 {
+			tc.check_node(tc.a.child(&node, 0))
+		}
+		if node.children_count > 0 {
+			fn_id := tc.fn_context.node_id
+			method_count := tc.method_values_by_fn[fn_id].len
+			tc.meta_evaluation_depth++
+			tc.check_node(tc.a.child(&node, node.children_count - 1))
+			tc.meta_evaluation_depth--
+			if method_count == 0 {
+				tc.method_values_by_fn.delete(fn_id)
+			} else {
+				tc.method_values_by_fn[fn_id] = tc.method_values_by_fn[fn_id][..method_count]
+			}
+		}
+		return
+	}
 	kind_id := node_kind_id(node)
 	// A function literal's return type names its own parameters; it is checked
 	// after they are bound, in check_fn_literal.
@@ -4255,6 +4275,9 @@ fn (mut tc TypeChecker) record_implicit_slice_clone_notice(id flat.NodeId) {
 	if node.kind != .index || node.value != 'range' || node.children_count < 1 {
 		return
 	}
+	// Keep the mutability decision for generic slices whose concrete type is not
+	// known yet, and for files whose notices are suppressed.
+	tc.a.nodes[int(id)].flags |= flat.node_flag_implicit_slice_clone
 	// Only array slices are implicitly cloned. `s[..n]` on a string or on a
 	// map/struct index yields no hidden copy, so reporting one there is wrong.
 	if unalias_type(tc.resolve_type(id)) !is Array {
@@ -4517,7 +4540,9 @@ fn (mut tc TypeChecker) check_assert_stmt(node flat.Node) {
 	// A condition that already has an error is not analysed: resolving its calls again would
 	// change the diagnostics.
 	if tc.errors.len == errors_before {
-		if effect_id, what := tc.assert_side_effect(condition_id, !tc.is_prod) {
+		if node.value == flat.fn_contract_runtime_marker {
+			tc.check_fn_contract(condition_id)
+		} else if effect_id, what := tc.assert_side_effect(condition_id, !tc.is_prod) {
 			tc.record_notice_at(.condition_mismatch, 'assert contains ${what}, which a `-prod` build drops together with the assert; bind the value first (`value := ...`) and assert on `value`', effect_id, tc.a.node(effect_id).pos)
 		}
 	}
@@ -8126,6 +8151,11 @@ fn (tc &TypeChecker) interface_pointer_source_root_is_local(id flat.NodeId) bool
 }
 
 fn (mut tc TypeChecker) check_comptime_if(id flat.NodeId, node flat.Node) {
+	if tc.meta_enabled {
+		// A later check may invalidate an earlier choice. Keep an unresolved
+		// entry too, so parallel workers propagate that change to the master.
+		tc.meta_comptime_branches[int(id)] = -1
+	}
 	metadata := node.generic_params()
 	if metadata.len > 0 && metadata[0] == '__v3_comptime_match' {
 		if tc.check_comptime_match_diagnostics(id, node) {
@@ -8149,6 +8179,11 @@ fn (mut tc TypeChecker) check_comptime_if(id flat.NodeId, node flat.Node) {
 		return
 	}
 	branch_index := if take_then { 0 } else { 1 }
+	if tc.meta_enabled {
+		// Capture the choice while the surrounding scope, generic bindings,
+		// and smartcasts are still available. Deferred evaluation reuses it.
+		tc.meta_comptime_branches[int(id)] = branch_index
+	}
 	if tc.cross_target_prefs != unsafe { nil } && comptime_cond_has_target_flag(node.value) {
 		for i in 0 .. node.children_count {
 			if i != branch_index {
@@ -9242,6 +9277,10 @@ fn (mut tc TypeChecker) check_infix(id flat.NodeId, node flat.Node) {
 	rhs_id := tc.a.child(&node, 1)
 	lhs_node := tc.a.node(lhs_id)
 	rhs_node := tc.a.node(rhs_id)
+	lhs_is_none := lhs_node.kind == .none_expr
+		|| (lhs_node.kind == .paren && tc.branch_tail_is_none_literal(lhs_id))
+	rhs_is_none := rhs_node.kind == .none_expr
+		|| (rhs_node.kind == .paren && tc.branch_tail_is_none_literal(rhs_id))
 	mut lhs_type := tc.infix_read_type(lhs_id)
 	mut rhs_type := tc.infix_read_type(rhs_id)
 	if node.op in [.eq, .ne] {
@@ -9327,7 +9366,7 @@ fn (mut tc TypeChecker) check_infix(id flat.NodeId, node flat.Node) {
 			lhs_type = tc.resolve_expr(lhs_id, rhs_type)
 		}
 	}
-	if lhs_node.kind == .none_expr && rhs_node.kind == .none_expr {
+	if lhs_is_none && rhs_is_none {
 		op := infix_operator_name(node.op) or { '' }
 		tc.record_error_at(.condition_mismatch, 'invalid operator `${op}` to `none` and `none`', id, node.pos)
 		if node.op in [.left_shift, .right_shift, .right_shift_unsigned] {
@@ -9468,8 +9507,30 @@ fn (mut tc TypeChecker) check_infix(id flat.NodeId, node flat.Node) {
 		}
 		return
 	}
-	if node.op in [.eq, .ne] && (lhs_node.kind == .none_expr
-		|| tc.a.node(rhs_id).kind == .none_expr || lhs_is_nil || rhs_is_nil) {
+	if node.op in [.eq, .ne] && (lhs_is_none || rhs_is_none) {
+		other_type := if lhs_is_none { rhs_type } else { lhs_type }
+		clean_other := unalias_type(other_type)
+		// A wrapped Result compares with `none` by its success, as before. A variable,
+		// field or element may read as its smartcast payload type (`if v[0] is Foo {
+		// assert v[0] != none }` with `v []?Sum`), so only reject other expressions.
+		mut other_id := if lhs_is_none { rhs_id } else { lhs_id }
+		for tc.valid_node_id(other_id) && tc.a.node(other_id).kind == .paren
+			&& tc.a.node(other_id).children_count > 0 {
+			other_id = tc.a.child(tc.a.node(other_id), 0)
+		}
+		other_kind := if tc.valid_node_id(other_id) {
+			tc.a.node(other_id).kind
+		} else {
+			flat.NodeKind.empty
+		}
+		if clean_other !is OptionType && clean_other !is ResultType && clean_other !is Unknown
+			&& other_kind !in [.ident, .selector, .index] {
+			op := infix_operator_name(node.op) or { '' }
+			tc.record_error_at(.condition_mismatch, 'cannot compare with `none` because `${other_type.name()}` is not an Option', id, tc.infix_operator_pos(node, op))
+		}
+		return
+	}
+	if node.op in [.eq, .ne] && (lhs_is_nil || rhs_is_nil) {
 		return
 	}
 	lhs_pointer_arithmetic := lhs_clean is Pointer && lhs_type.source_type_id() != flat.source_type_voidptr
@@ -13352,7 +13413,8 @@ fn (mut tc TypeChecker) check_sql_update_fields(id flat.NodeId, node flat.Node, 
 		}
 		for name in sql_update_assignment_fields(assignments) {
 			field := tc.sql_orm_update_source_field(table_name, name) or { continue }
-			if struct_field_has_attr(field, 'immutable') {
+			if struct_field_has_attr(field, 'immutable')
+				|| struct_field_has_attr(field, 'sql_insert_only') {
 				tc.record_sql_error_at(.assignment_mismatch, 'ORM: cannot update insert-only field `${table_name}.${field.value}` (@[immutable])', id,
 					tc.sql_expr_text_pos(source_node, name, 0, name.len))
 			} else if struct_field_has_attr(field, 'fkey') {
