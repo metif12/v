@@ -1844,12 +1844,29 @@ fn materialize_text_module(tm TextModule) !&Module {
 			}
 		}
 	}
+	// Unreachable blocks leave gaps in the layouts while keeping their global IDs,
+	// and detached instructions can still reference them: grow the range with every
+	// block operand so each referenced ID gets a slot.
+	for f in tm.funcs {
+		for b in f.blocks {
+			max_block_id = text_max_block_operand(b.instrs, max_block_id)
+		}
+	}
+	max_block_id = text_max_block_operand(tm.detached, max_block_id)
 	for id in 0 .. int(max_block_id) + 1 {
 		bid := BlockID(id)
-		fi := block_funcs[bid] or { return error('ssa: missing block id @b${id}') }
-		new_id := m.add_block(fi, block_names[bid])
-		if new_id != bid {
-			return error('ssa: blocks out of order')
+		if fi := block_funcs[bid] {
+			new_id := m.add_block(fi, block_names[bid])
+			if new_id != bid {
+				return error('ssa: blocks out of order')
+			}
+			continue
+		}
+		// A block removed from every layout still owns its ID: keep an inert slot so
+		// later IDs keep their printed numbers and block operands stay in range.
+		m.blocks << BasicBlock{
+			id:     bid
+			parent: -1
 		}
 	}
 	for fi, f in tm.funcs {
@@ -1980,6 +1997,24 @@ fn materialize_text_module(tm TextModule) !&Module {
 		m.asm_specs << spec
 	}
 	return m
+}
+
+// text_max_block_operand returns the largest block id that `instrs` reference as
+// a block operand, so the materializer reserves a slot for blocks that no
+// function layout lists any more.
+fn text_max_block_operand(instrs []TextInstrDef, max_block_id BlockID) BlockID {
+	mut max_id := max_block_id
+	for ins in instrs {
+		tmp := Instruction{
+			op: ins.op
+		}
+		for oi, op_id in ins.operands {
+			if tmp.is_block_operand(oi) && int(op_id) > int(max_id) {
+				max_id = BlockID(op_id)
+			}
+		}
+	}
+	return max_id
 }
 
 // append_text_instr appends one parsed instruction and links its value.
