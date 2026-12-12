@@ -140,7 +140,7 @@ fn mldsa_kind_from_sigalg(val []u8) !mldsa.Kind {
 
 // slh_dsa_params_from_sigalg maps a signatureAlgorithm value to its
 // SLH-DSA parameter set; the value must be exactly one OID.
-fn slh_dsa_params_from_sigalg(val []u8) !slh_dsa.ParameterSet {
+fn slh_dsa_params_from_sigalg(val []u8) !slh_dsa.Kind {
 	if sigalg_is_exact(val, oid_slh_dsa_sha2_128s) {
 		return .sha2_128s
 	}
@@ -378,13 +378,13 @@ fn verify_child_mldsa(child &Certificate, raw []u8, kind mldsa.Kind) ! {
 
 // verify_child_slh_dsa verifies a child against an SLH-DSA parent key
 // (all 12 parameter sets are instantiated by the pure-V primitive).
-fn verify_child_slh_dsa(child &Certificate, raw []u8, params slh_dsa.ParameterSet) ! {
+fn verify_child_slh_dsa(child &Certificate, raw []u8, params slh_dsa.Kind) ! {
 	sig_params := slh_dsa_params_from_sigalg(child.sig_alg_val)!
 	if sig_params != params {
 		return error('x509: SLH-DSA sigAlg/key mismatch')
 	}
-	pk := slh_dsa.public_key_from_bytes(params, raw)!
-	if !slh_dsa.verify(child.tbs_der, child.signature, [], pk) {
+	pk := slh_dsa.public_key_from_bytes(raw, params)!
+	if !(pk.verify(child.signature, child.tbs_der, slh_dsa.SignerOpts{}) or { false }) {
 		return error('x509: bad signature')
 	}
 }

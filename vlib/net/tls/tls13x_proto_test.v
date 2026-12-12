@@ -640,9 +640,9 @@ fn test_tls13x_group_offer_select() {
 	assert ffdhe_compute(priv_c, pub_d, named_group_ffdhe3072)! == ffdhe_compute(priv_d,
 		pub_c, named_group_ffdhe3072)!
 	// Pure ML-KEM KEM round trip through the handshake helpers.
-	ek, dk := mlkem.generate_keypair(.ml_kem_768) or { panic(err) }
-	ct, ss := mlkem.encapsulate(ek) or { panic(err) }
-	assert mlkem.decapsulate(ct, dk)! == ss
+	ek, dk := mlkem.keygen(.ml_kem_768) or { panic(err) }
+	ct, ss := mlkem.encaps(ek) or { panic(err) }
+	assert mlkem.decaps(dk, ct)! == ss
 }
 
 // Fragmentation: a ~50KB SLH-DSA flight spans several records and still

@@ -50,7 +50,7 @@ fn slh_openssl_bin() string {
 
 // slh_case bundles one SLH-DSA SHAKE parameter set's TLS parameters.
 struct SlhCase {
-	params  slh_dsa.ParameterSet
+	params  slh_dsa.Kind
 	scheme  u16
 	pk_len  int
 	sig_len int
@@ -233,13 +233,13 @@ fn test_slh_chain_tampered() {
 fn test_slh_vgen_chains() {
 	now := time.now()
 	for cs in slh_all_cases() {
-		ca_priv, _ := slh_dsa.keygen(cs.params) or { panic('ca keygen') }
+		ca_priv := slh_dsa.generate(cs.params) or { panic('ca keygen') }
 		ca_cert, _ := x509.generate_self_signed_slh_dsa(x509.CertGenOptions{
 			common_name: 'Test SLH-DSA CA'
 			not_before:  now
 			not_after:   now.add_days(3650)
 		}, ca_priv, cs.params) or { panic('ca gen') }
-		leaf_priv, _ := slh_dsa.keygen(cs.params) or { panic('leaf keygen') }
+		leaf_priv := slh_dsa.generate(cs.params) or { panic('leaf keygen') }
 		_, leaf_der := x509.generate_ca_signed_slh_dsa(x509.CertGenOptions{
 			common_name: 'leaf.example.com'
 			dns_names:   ['leaf.example.com']
@@ -256,7 +256,7 @@ fn test_slh_vgen_chains() {
 		// openssl fixtures at the verify layer (verify is fast for all
 		// sets; only signing is slow).
 		if cs.params == .shake_128s {
-			other_priv, _ := slh_dsa.keygen(.shake_128f) or { panic('other keygen') }
+			other_priv := slh_dsa.generate(.shake_128f) or { panic('other keygen') }
 			other_ca, _ := x509.generate_self_signed_slh_dsa(x509.CertGenOptions{
 				common_name: 'Other CA'
 				not_before:  now
@@ -298,7 +298,7 @@ fn test_slh_vgen_chains() {
 // unverifiable certificate.
 fn test_slh_key_params_mismatch() {
 	now := time.now()
-	priv128f, _ := slh_dsa.keygen(.shake_128f) or { panic('keygen') }
+	priv128f := slh_dsa.generate(.shake_128f) or { panic('keygen') }
 	x509.generate_self_signed_slh_dsa(x509.CertGenOptions{
 		common_name: 'Mismatch CA'
 		not_before:  now
@@ -315,14 +315,14 @@ fn test_slh_key_params_mismatch() {
 // that the pure-V primitive implements the SHA2 sets.
 fn test_slh_sha2_supported() {
 	now := time.now()
-	priv, _ := slh_dsa.keygen(.sha2_128s) or { panic('sha2 keygen: ${err}') }
+	priv := slh_dsa.generate(.sha2_128s) or { panic('sha2 keygen: ${err}') }
 	ca, _ := x509.generate_self_signed_slh_dsa(x509.CertGenOptions{
 		common_name: 'SHA2 CA'
 		not_before:  now
 		not_after:   now.add_days(30)
 	}, priv, .sha2_128s) or { panic('sha2 ca gen: ${err}') }
 	ca_pk := ca.public_key() or { panic('sha2 ca pubkey: ${err}') }
-	leaf_priv, _ := slh_dsa.keygen(.sha2_128s) or { panic('sha2 leaf keygen: ${err}') }
+	leaf_priv := slh_dsa.generate(.sha2_128s) or { panic('sha2 leaf keygen: ${err}') }
 	_, leaf_der := x509.generate_ca_signed_slh_dsa(x509.CertGenOptions{
 		common_name: 'sha2.example.com'
 		dns_names:   ['sha2.example.com']
@@ -370,10 +370,10 @@ fn test_slh_sigalg_params_present() {
 fn test_slh_cv_roundtrips() {
 	content := 'slh certificate verify'.bytes()
 	for cs in slh_all_cases() {
-		priv, _ := slh_dsa.keygen(cs.params) or { panic('keygen') }
-		raw := priv.public_key().bytes()
+		priv := slh_dsa.generate(cs.params) or { panic('keygen') }
+		raw := priv.public_key()!.bytes()
 		assert raw.len == cs.pk_len
-		sig := slh_dsa.sign_deterministic(content, [], priv) or { panic('sign') }
+		sig := priv.sign(content, slh_dsa.SignerOpts{ deterministic: true }) or { panic('sign') }
 		assert sig.len == cs.sig_len
 		mut body := []u8{}
 		body << u8(cs.scheme >> 8)
@@ -413,10 +413,10 @@ fn test_slh_cv_roundtrips() {
 
 // test_slh_cv_mismatch locks scheme/key agreement for SLH-DSA.
 fn test_slh_cv_mismatch() {
-	priv, _ := slh_dsa.keygen(.shake_128s) or { panic('keygen') }
-	raw := priv.public_key().bytes()
+	priv := slh_dsa.generate(.shake_128s) or { panic('keygen') }
+	raw := priv.public_key()!.bytes()
 	content := 'mismatch'.bytes()
-	sig := slh_dsa.sign_deterministic(content, [], priv) or { panic('sign') }
+	sig := priv.sign(content, slh_dsa.SignerOpts{ deterministic: true }) or { panic('sign') }
 	// Right key, wrong scheme (128f instead of 128s).
 	mut body := []u8{}
 	body << u8(0x09)
@@ -437,9 +437,9 @@ fn test_slh_cv_mismatch() {
 		verify_certificate_verify(ebody, pk128s, content) or {
 			assert err.msg().contains('mismatch') || err.msg().contains('scheme')
 			// SHA2 direction: a SHA2-128f key presented under a SHAKE scheme.
-			priv2, _ := slh_dsa.keygen(.sha2_128f) or { panic('keygen') }
-			raw2 := priv2.public_key().bytes()
-			sig2 := slh_dsa.sign_deterministic(content, [], priv2) or { panic('sign') }
+			priv2 := slh_dsa.generate(.sha2_128f) or { panic('keygen') }
+			raw2 := priv2.public_key()!.bytes()
+			sig2 := priv2.sign(content, slh_dsa.SignerOpts{ deterministic: true }) or { panic('sign') }
 			mut sbody := []u8{}
 			sbody << u8(0x09)
 			sbody << u8(0x17)
@@ -518,7 +518,7 @@ fn test_slh_server_key_loading() {
 // not at an earlier parse gate.
 fn test_slh_server_key_loading_match() {
 	td := os.join_path(@VEXEROOT, 'vlib/net/tls/testdata')
-	other_priv, _ := slh_dsa.keygen(.shake_128f) or { panic('keygen') }
+	other_priv := slh_dsa.generate(.shake_128f) or { panic('keygen') }
 	priv_pem := slh_pkcs8_pem(other_priv, .shake_128f)
 	new_server_handshake_with_config(.off, Config{
 		cert:    os.join_path(td, 'slhshake128f_leaf_cert.pem')
@@ -562,13 +562,13 @@ fn slh_der_tlv(tag u8, content []u8) []u8 {
 // slh_pkcs8_pem encodes an SLH-DSA private key as PKCS#8 PEM (test-only):
 // the privateKey OCTET STRING holds the raw 4n-byte key, matching what
 // `openssl genpkey -algorithm SLH-DSA-...` emits.
-fn slh_pkcs8_pem(priv slh_dsa.PrivateKey, params slh_dsa.ParameterSet) string {
+fn slh_pkcs8_pem(priv slh_dsa.PrivateKey, params slh_dsa.Kind) string {
 	tail := slh_dsa_sigalg_tail(params)
 	oid := slh_der_tlv(0x06, [u8(0x60), 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, tail])
 	alg := slh_der_tlv(0x30, oid)
 	mut body := slh_der_tlv(0x02, [u8(0)])
 	body << alg
-	body << slh_der_tlv(0x04, priv.bytes())
+	body << slh_der_tlv(0x04, priv.bytes() or { panic('slh private key bytes: ${err}') })
 	der := slh_der_tlv(0x30, body)
 	return pem.Block{
 		block_type: 'PRIVATE KEY'
@@ -608,8 +608,14 @@ fn test_slh_loopback() {
 				roots: [ca_cert]
 			}
 		}
-		mut c := dial('127.0.0.1', port, client_cfg) or { panic('dial: ${err}') }
-		c.handshake() or { panic('client hs ${cs.scheme:04x}: ${err}') }
+		// Slow SLH-DSA signs (non-prod builds, loaded CI runners) can
+		// stall the server flight past the pinned toolchain's 30s
+		// default socket read timeout; allow the handshake room while
+		// keeping a hard bound so a real hang still fails loudly.
+		mut c := dial_with_timeouts('127.0.0.1', port, client_cfg, Timeouts{
+			connect_timeout_ms:   5000
+			handshake_timeout_ms: 120000
+		}) or { panic('client hs ${cs.scheme:04x}: ${err}') }
 		c.write('ping'.bytes()) or { panic(err) }
 		mut buf := []u8{len: 4}
 		n := c.read(mut buf) or { panic(err) }
@@ -682,7 +688,7 @@ fn test_slh_openssl_interop() {
 	if bin == '' {
 		return
 	}
-	ca_priv, _ := slh_dsa.keygen(.shake_128s) or { panic('ca keygen') }
+	ca_priv := slh_dsa.generate(.shake_128s) or { panic('ca keygen') }
 	now := time.now()
 	ca_cert, ca_der := x509.generate_self_signed_slh_dsa(x509.CertGenOptions{
 		common_name: 'Test SLH-DSA CA'
@@ -690,7 +696,7 @@ fn test_slh_openssl_interop() {
 		not_after:   now.add_days(3650)
 		is_ca:       true
 	}, ca_priv, .shake_128s) or { panic('ca gen') }
-	leaf_priv, _ := slh_dsa.keygen(.shake_128s) or { panic('leaf keygen') }
+	leaf_priv := slh_dsa.generate(.shake_128s) or { panic('leaf keygen') }
 	_, leaf_der := x509.generate_ca_signed_slh_dsa(x509.CertGenOptions{
 		common_name: 'leaf.example.com'
 		dns_names:   ['leaf.example.com']
@@ -782,7 +788,7 @@ fn test_slh_sha2_vgen_openssl_verify() {
 	if bin == '' {
 		return
 	}
-	ca_priv, _ := slh_dsa.keygen(.sha2_128s) or { panic('ca keygen') }
+	ca_priv := slh_dsa.generate(.sha2_128s) or { panic('ca keygen') }
 	now := time.now()
 	ca_cert, ca_der := x509.generate_self_signed_slh_dsa(x509.CertGenOptions{
 		common_name: 'Test SHA2-128s CA'
@@ -790,7 +796,7 @@ fn test_slh_sha2_vgen_openssl_verify() {
 		not_after:   now.add_days(3650)
 		is_ca:       true
 	}, ca_priv, .sha2_128s) or { panic('ca gen') }
-	leaf_priv, _ := slh_dsa.keygen(.sha2_128s) or { panic('leaf keygen') }
+	leaf_priv := slh_dsa.generate(.sha2_128s) or { panic('leaf keygen') }
 	_, leaf_der := x509.generate_ca_signed_slh_dsa(x509.CertGenOptions{
 		common_name: 'leaf.example.com'
 		dns_names:   ['leaf.example.com']
@@ -826,13 +832,13 @@ fn test_slh_slow_sets_fresh_sign_openssl_verify() {
 	if bin == '' {
 		return
 	}
-	for params in [slh_dsa.ParameterSet.shake_128s, .shake_192s, .shake_256s] {
+	for params in [slh_dsa.Kind.shake_128s, .shake_192s, .shake_256s] {
 		tag := match params {
 			.shake_128s { 'shake128s' }
 			.shake_192s { 'shake192s' }
 			else { 'shake256s' }
 		}
-		ca_priv, _ := slh_dsa.keygen(params) or { panic('ca keygen ${tag}') }
+		ca_priv := slh_dsa.generate(params) or { panic('ca keygen ${tag}') }
 		now := time.now()
 		ca_cert, ca_der := x509.generate_self_signed_slh_dsa(x509.CertGenOptions{
 			common_name: 'Test SLH Slow CA ${tag}'
@@ -840,7 +846,7 @@ fn test_slh_slow_sets_fresh_sign_openssl_verify() {
 			not_after:   now.add_days(3650)
 			is_ca:       true
 		}, ca_priv, params) or { panic('ca gen ${tag}') }
-		leaf_priv, _ := slh_dsa.keygen(params) or { panic('leaf keygen ${tag}') }
+		leaf_priv := slh_dsa.generate(params) or { panic('leaf keygen ${tag}') }
 		_, leaf_der := x509.generate_ca_signed_slh_dsa(x509.CertGenOptions{
 			common_name: 'leaf.example.com'
 			dns_names:   ['leaf.example.com']

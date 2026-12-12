@@ -106,7 +106,7 @@ pub fn new_client_handshake(host string, alpn []string, pq_mode PostQuantumMode,
 		mlkem_eks:     map[u16]mlkem.EncapsulationKey{}
 	}
 	if pq_mode != .off {
-		ek, dk := mlkem.keygen()!
+		ek, dk := mlkem.keygen(.ml_kem_768)!
 		h.mlkem_ek = ek
 		h.mlkem_dk = dk
 		h.has_mlkem = true
@@ -127,7 +127,7 @@ fn (mut h ClientHandshake) client_share_for(group u16) ![]u8 {
 		mut ek := h.mlkem_ek
 		mut have := h.has_mlkem
 		if !have {
-			new_ek, new_dk := mlkem.generate_keypair(.ml_kem_768)!
+			new_ek, new_dk := mlkem.keygen(.ml_kem_768)!
 			h.mlkem_eks[group] = new_ek
 			h.mlkem_dks[group] = new_dk
 			ek = new_ek
@@ -135,7 +135,7 @@ fn (mut h ClientHandshake) client_share_for(group u16) ![]u8 {
 		}
 		mut hybrid_key := []u8{}
 		hybrid_key << pk_bytes
-		hybrid_key << ek.data
+		hybrid_key << ek.bytes()
 		return key_share_entry(group, hybrid_key)
 	}
 	if group == named_group_secp256r1 {
@@ -160,10 +160,10 @@ fn (mut h ClientHandshake) client_share_for(group u16) ![]u8 {
 	if group == named_group_mlkem512 || group == named_group_mlkem768
 		|| group == named_group_mlkem1024 {
 		variant := mlkem_variant_for_group(group)!
-		ek, dk := mlkem.generate_keypair(variant)!
+		ek, dk := mlkem.keygen(variant)!
 		h.mlkem_eks[group] = ek
 		h.mlkem_dks[group] = dk
-		return key_share_entry(group, ek.data)
+		return key_share_entry(group, ek.bytes())
 	}
 	return error('tls: unsupported client group ${group}')
 }
@@ -193,12 +193,10 @@ pub fn (mut h ClientHandshake) build_client_hello() ![]u8 {
 		if h.has_mlkem && h.pq_mode != .hybrid_require {
 			groups << named_group_x25519_mlkem768
 		}
-		sg_tmp := supported_groups_data_for(groups)
-		_ = sg_tmp
 		if h.has_mlkem {
 			mut hybrid_key := []u8{}
 			hybrid_key << pk_bytes
-			hybrid_key << h.mlkem_ek.data
+			hybrid_key << h.mlkem_ek.bytes()
 			if h.pq_mode == .hybrid_prefer {
 				entries << key_share_entry(named_group_x25519, pk_bytes)
 				entries << key_share_entry(named_group_x25519_mlkem768, hybrid_key)
@@ -457,7 +455,7 @@ pub fn (mut h ClientHandshake) process_server_hello(sh_msg []u8) ! {
 		x_pub := server_pub[..32].clone()
 		ct_bytes := server_pub[32..].clone()
 		x_shared := h.echd_priv.x25519(x_pub) or { return err }
-		mlkem_ss := mlkem.decaps(dk, mlkem.Ciphertext{ data: ct_bytes }) or { return err }
+		mlkem_ss := mlkem.decaps(dk, ct_bytes) or { return err }
 		shared << x_shared
 		shared << mlkem_ss
 	} else if server_group == named_group_x25519 {
@@ -489,7 +487,7 @@ pub fn (mut h ClientHandshake) process_server_hello(sh_msg []u8) ! {
 	} else if server_group == named_group_mlkem512 || server_group == named_group_mlkem768
 		|| server_group == named_group_mlkem1024 {
 		dk := h.mlkem_dks[server_group] or { return error('tls: missing ML-KEM share') }
-		shared = mlkem.decaps(dk, mlkem.Ciphertext{ data: server_pub }) or { return err }
+		shared = mlkem.decaps(dk, server_pub) or { return err }
 	} else {
 		if h.pq_mode == .hybrid_require {
 			return error('tls: hybrid key exchange required')

@@ -235,7 +235,7 @@ pub fn verify_cert_signature_mldsa(child_der []u8, parent_raw []u8, kind mldsa.K
 // signature-algorithm OID 2.16.840.1.101.3.4.3.X: arcs 20-25 (0x14-0x19) are
 // the SHA2 sets, arcs 26-31 (0x1a-0x1f) the SHAKE sets. Verified against
 // `openssl list -signature-algorithms` (OpenSSL 4.1.0).
-fn slh_dsa_sigalg_tail(params slh_dsa.ParameterSet) u8 {
+fn slh_dsa_sigalg_tail(params slh_dsa.Kind) u8 {
 	return match params {
 		.sha2_128s { u8(0x14) }
 		.sha2_128f { u8(0x15) }
@@ -254,14 +254,14 @@ fn slh_dsa_sigalg_tail(params slh_dsa.ParameterSet) u8 {
 
 // slh_dsa_sigalg_content returns the DER content bytes of the
 // signature-algorithm OID for an SLH-DSA parameter set.
-fn slh_dsa_sigalg_content(params slh_dsa.ParameterSet) []u8 {
+fn slh_dsa_sigalg_content(params slh_dsa.Kind) []u8 {
 	return [u8(0x60), 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, slh_dsa_sigalg_tail(params)]
 }
 
 // slh_dsa_all_params lists every SLH-DSA parameter set in OID order.
-fn slh_dsa_all_params() []slh_dsa.ParameterSet {
+fn slh_dsa_all_params() []slh_dsa.Kind {
 	return [
-		slh_dsa.ParameterSet.sha2_128s,
+		slh_dsa.Kind.sha2_128s,
 		.sha2_128f,
 		.sha2_192s,
 		.sha2_192f,
@@ -279,7 +279,7 @@ fn slh_dsa_all_params() []slh_dsa.ParameterSet {
 // slh_dsa_params_from_sigalg maps a certificate sigAlg SEQUENCE value to its
 // SLH-DSA parameter set. The value must be exactly one OID (no parameters);
 // everything else is rejected.
-fn slh_dsa_params_from_sigalg(sigalg_val []u8) !slh_dsa.ParameterSet {
+fn slh_dsa_params_from_sigalg(sigalg_val []u8) !slh_dsa.Kind {
 	for params in slh_dsa_all_params() {
 		if der_is_single_oid(sigalg_val, slh_dsa_sigalg_content(params)) {
 			return params
@@ -291,7 +291,7 @@ fn slh_dsa_params_from_sigalg(sigalg_val []u8) !slh_dsa.ParameterSet {
 // verify_cert_signature_slh_dsa verifies a certificate signature against a
 // parent SLH-DSA key. SLH-DSA signs the raw TBS bytes (no pre-hash, pure
 // variant); the certificate sigAlg OID must match the parent key variant.
-pub fn verify_cert_signature_slh_dsa(child_der []u8, parent_raw []u8, params slh_dsa.ParameterSet) ! {
+pub fn verify_cert_signature_slh_dsa(child_der []u8, parent_raw []u8, params slh_dsa.Kind) ! {
 	tag, cert_val, _ := der_tlv(child_der) or { return err }
 	if tag != 0x30 {
 		return error('tls: expected cert SEQUENCE')
@@ -316,8 +316,8 @@ pub fn verify_cert_signature_slh_dsa(child_der []u8, parent_raw []u8, params slh
 	}
 	sig := sig_val[1..].clone()
 
-	pk := slh_dsa.public_key_from_bytes(params, parent_raw) or { return err }
-	if !slh_dsa.verify(tbs_raw, sig, [], pk) {
+	pk := slh_dsa.public_key_from_bytes(parent_raw, params) or { return err }
+	if !(pk.verify(sig, tbs_raw, slh_dsa.SignerOpts{}) or { false }) {
 		return error(error_bad_signature)
 	}
 }
@@ -508,12 +508,12 @@ pub fn verify_certificate_verify(cv_body []u8, pk x509.PublicKey, content []u8) 
 		// codepoint order matches the x509 OID order (.20-.25).
 		u16(0x0911), u16(0x0912), u16(0x0913), u16(0x0914), u16(0x0915), u16(0x0916) {
 			params := match scheme {
-				u16(0x0911) { slh_dsa.ParameterSet.sha2_128s }
-				u16(0x0912) { slh_dsa.ParameterSet.sha2_128f }
-				u16(0x0913) { slh_dsa.ParameterSet.sha2_192s }
-				u16(0x0914) { slh_dsa.ParameterSet.sha2_192f }
-				u16(0x0915) { slh_dsa.ParameterSet.sha2_256s }
-				else { slh_dsa.ParameterSet.sha2_256f }
+				u16(0x0911) { slh_dsa.Kind.sha2_128s }
+				u16(0x0912) { slh_dsa.Kind.sha2_128f }
+				u16(0x0913) { slh_dsa.Kind.sha2_192s }
+				u16(0x0914) { slh_dsa.Kind.sha2_192f }
+				u16(0x0915) { slh_dsa.Kind.sha2_256s }
+				else { slh_dsa.Kind.sha2_256f }
 			}
 			raw := match pk {
 				x509.SlhDsaSha2128sPublicKey {
@@ -556,8 +556,8 @@ pub fn verify_certificate_verify(cv_body []u8, pk x509.PublicKey, content []u8) 
 					return error('tls: scheme/key mismatch in CertificateVerify')
 				}
 			}
-			spk := slh_dsa.public_key_from_bytes(params, raw) or { return err }
-			if !slh_dsa.verify(content, sig, [], spk) {
+			spk := slh_dsa.public_key_from_bytes(raw, params) or { return err }
+			if !(spk.verify(sig, content, slh_dsa.SignerOpts{}) or { false }) {
 				return error('tls: certificate verify failed')
 			}
 		}
@@ -568,12 +568,12 @@ pub fn verify_certificate_verify(cv_body []u8, pk x509.PublicKey, content []u8) 
 		// the ml_dsa-style control (mldsa44 -> 0x0904) matches this repo.
 		u16(0x0917), u16(0x0918), u16(0x0919), u16(0x091a), u16(0x091b), u16(0x091c) {
 			params := match scheme {
-				u16(0x0917) { slh_dsa.ParameterSet.shake_128s }
-				u16(0x0918) { slh_dsa.ParameterSet.shake_128f }
-				u16(0x0919) { slh_dsa.ParameterSet.shake_192s }
-				u16(0x091a) { slh_dsa.ParameterSet.shake_192f }
-				u16(0x091b) { slh_dsa.ParameterSet.shake_256s }
-				else { slh_dsa.ParameterSet.shake_256f }
+				u16(0x0917) { slh_dsa.Kind.shake_128s }
+				u16(0x0918) { slh_dsa.Kind.shake_128f }
+				u16(0x0919) { slh_dsa.Kind.shake_192s }
+				u16(0x091a) { slh_dsa.Kind.shake_192f }
+				u16(0x091b) { slh_dsa.Kind.shake_256s }
+				else { slh_dsa.Kind.shake_256f }
 			}
 			raw := match pk {
 				x509.SlhDsaShake128sPublicKey {
@@ -616,8 +616,8 @@ pub fn verify_certificate_verify(cv_body []u8, pk x509.PublicKey, content []u8) 
 					return error('tls: scheme/key mismatch in CertificateVerify')
 				}
 			}
-			spk := slh_dsa.public_key_from_bytes(params, raw) or { return err }
-			if !slh_dsa.verify(content, sig, [], spk) {
+			spk := slh_dsa.public_key_from_bytes(raw, params) or { return err }
+			if !(spk.verify(sig, content, slh_dsa.SignerOpts{}) or { false }) {
 				return error('tls: certificate verify failed')
 			}
 		}

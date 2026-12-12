@@ -8,7 +8,6 @@ import crypto.sha512
 import crypto.slh_dsa
 import crypto.subtle
 import crypto.x509
-import time
 import x.crypto.mldsa
 
 // Mutual TLS (RFC 8446 §4.3.2, §4.4.2).
@@ -50,12 +49,13 @@ pub mut:
 
 // load_slh_dsa_credential loads an SLH-DSA SHAKE private key from a PKCS#8
 // PEM block, requiring it to match the leaf public key.
-fn load_slh_dsa_credential(key_block pem.Block, leaf_raw []u8, params slh_dsa.ParameterSet, kind ServerKeyKind) !CredentialKeys {
+fn load_slh_dsa_credential(key_block pem.Block, leaf_raw []u8, params slh_dsa.Kind, kind ServerKeyKind) !CredentialKeys {
 	if key_block.block_type != 'PRIVATE KEY' {
 		return error('tls: SLH-DSA key must be PKCS#8 PEM')
 	}
 	priv := parse_slh_dsa_private_key(key_block.data, params)!
-	if subtle.constant_time_compare(priv.public_key().bytes(), leaf_raw) != 1 {
+	pk := priv.public_key()!
+	if subtle.constant_time_compare(pk.bytes(), leaf_raw) != 1 {
 		return error('tls: certificate and private key do not match')
 	}
 	return CredentialKeys{
@@ -294,7 +294,7 @@ pub fn sign_cv_with_ed(kind ServerKeyKind, scheme u16, ecdsa_priv ?ecdsa.Private
 		.slh_shake_128s, .slh_shake_128f, .slh_shake_192s, .slh_shake_192f, .slh_shake_256s,
 		.slh_shake_256f, .slh_sha2_128s, .slh_sha2_128f, .slh_sha2_192s, .slh_sha2_192f,
 		.slh_sha2_256s, .slh_sha2_256f {
-			return slh_dsa.sign(content, [], slh_dsa_priv) or { return err }
+			return slh_dsa_priv.sign(content, slh_dsa.SignerOpts{}) or { return err }
 		}
 		.rsa {
 			return match scheme {

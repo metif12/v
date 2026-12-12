@@ -84,7 +84,7 @@ pub mut:
 	mldsa_priv mldsa.PrivateKey
 	mldsa_kind mldsa.Kind = .ml_dsa_44
 	slh_priv   slh_dsa.PrivateKey
-	slh_params slh_dsa.ParameterSet = .shake_128s
+	slh_params slh_dsa.Kind = .shake_128s
 }
 
 // sign_tbs signs TBS bytes with signer, returning the signature and the
@@ -125,7 +125,7 @@ pub fn sign_tbs(signer CertSigner, tbs []u8) !([]u8, string) {
 			sig, oid
 		}
 		.slh_dsa {
-			sig := slh_dsa.sign_deterministic(tbs, [], signer.slh_priv)!
+			sig := signer.slh_priv.sign(tbs, slh_dsa.SignerOpts{ deterministic: true })!
 			sig, slh_dsa_sigalg_oid(signer.slh_params)
 		}
 	}
@@ -577,7 +577,7 @@ fn issuer_ski_for_crl(issuer &Certificate, signer CertSigner) ![]u8 {
 			signer.mldsa_priv.public_key().bytes()
 		}
 		.slh_dsa {
-			signer.slh_priv.public_key().bytes()
+			signer.slh_priv.public_key()!.bytes()
 		}
 	}
 	return sha1.sum(raw)

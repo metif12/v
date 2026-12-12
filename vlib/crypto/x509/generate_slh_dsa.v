@@ -5,7 +5,7 @@ import crypto.slh_dsa
 // slh_dsa_sigalg_oid maps an SLH-DSA parameter set to its
 // signature-algorithm OID (which doubles as the SPKI algorithm OID,
 // like ML-DSA).
-fn slh_dsa_sigalg_oid(params slh_dsa.ParameterSet) string {
+fn slh_dsa_sigalg_oid(params slh_dsa.Kind) string {
 	return match params {
 		.shake_128s { oid_slh_dsa_shake_128s }
 		.shake_128f { oid_slh_dsa_shake_128f }
@@ -24,7 +24,7 @@ fn slh_dsa_sigalg_oid(params slh_dsa.ParameterSet) string {
 
 // slh_dsa_spki builds a SubjectPublicKeyInfo for a raw SLH-DSA public key:
 // SEQUENCE { SEQUENCE { OID }, BIT STRING raw } with absent parameters.
-fn slh_dsa_spki(raw []u8, params slh_dsa.ParameterSet) []u8 {
+fn slh_dsa_spki(raw []u8, params slh_dsa.Kind) []u8 {
 	mut alg_content := []u8{}
 	for b in encode_oid(slh_dsa_sigalg_oid(params)) { alg_content << b }
 	alg := der_seq(alg_content)
@@ -38,21 +38,21 @@ fn slh_dsa_spki(raw []u8, params slh_dsa.ParameterSet) []u8 {
 // slh_dsa_check_wired validates the parameter set against the pure-V
 // primitive (all 12 SLH-DSA sets are instantiated; kept as a call-site
 // gate for future instantiations).
-fn slh_dsa_check_wired(params slh_dsa.ParameterSet) ! {
-	_ = slh_dsa.get_params(params)
+fn slh_dsa_check_wired(params slh_dsa.Kind) ! {
+	_ = params.param_info()
 }
 
 // generate_self_signed_slh_dsa creates a self-signed SLH-DSA certificate.
 // The TBS bytes are signed directly (deterministic pure SLH-DSA signing for
 // stable test fixtures); the outer sigAlg OID matches the parameter set.
 // The key must agree with params (checked by parameter-set equality).
-pub fn generate_self_signed_slh_dsa(opts CertGenOptions, key slh_dsa.PrivateKey, params slh_dsa.ParameterSet) !(Certificate, []u8) {
+pub fn generate_self_signed_slh_dsa(opts CertGenOptions, key slh_dsa.PrivateKey, params slh_dsa.Kind) !(Certificate, []u8) {
 	check_ip_names(opts.ip_names)!
-	if key.params != params {
+	if key.kind() != params {
 		return error('x509: SLH-DSA key/params mismatch')
 	}
 	slh_dsa_check_wired(params)!
-	raw := key.public_key().bytes()
+	raw := key.public_key()!.bytes()
 	serial := fresh_serial() or { return err }
 
 	mut name_content := []u8{}
@@ -82,7 +82,7 @@ pub fn generate_self_signed_slh_dsa(opts CertGenOptions, key slh_dsa.PrivateKey,
 		opts, ski, ski, policy_exts(opts))
 	tbs_der := der_seq(tbs)
 
-	sig := slh_dsa.sign_deterministic(tbs_der, [], key) or { return err }
+	sig := key.sign(tbs_der, slh_dsa.SignerOpts{ deterministic: true }) or { return err }
 	bsig := der_bitstr(sig)
 
 	mut cert_content := []u8{}
@@ -100,18 +100,18 @@ pub fn generate_self_signed_slh_dsa(opts CertGenOptions, key slh_dsa.PrivateKey,
 // cross-variant support); the sigAlg OID follows the CA parameter set and
 // the SPKI follows the leaf parameter set. Each key must agree with its
 // parameter set.
-pub fn generate_ca_signed_slh_dsa(leaf_opts CertGenOptions, leaf_key slh_dsa.PrivateKey, leaf_params slh_dsa.ParameterSet, ca_cert &Certificate, ca_key slh_dsa.PrivateKey, ca_params slh_dsa.ParameterSet) !(Certificate, []u8) {
+pub fn generate_ca_signed_slh_dsa(leaf_opts CertGenOptions, leaf_key slh_dsa.PrivateKey, leaf_params slh_dsa.Kind, ca_cert &Certificate, ca_key slh_dsa.PrivateKey, ca_params slh_dsa.Kind) !(Certificate, []u8) {
 	check_ip_names(leaf_opts.ip_names)!
-	if leaf_key.params != leaf_params {
+	if leaf_key.kind() != leaf_params {
 		return error('x509: SLH-DSA leaf key/params mismatch')
 	}
-	if ca_key.params != ca_params {
+	if ca_key.kind() != ca_params {
 		return error('x509: SLH-DSA CA key/params mismatch')
 	}
 	slh_dsa_check_wired(leaf_params)!
 	slh_dsa_check_wired(ca_params)!
 	issuer_der := extract_subject_der(ca_cert.raw) or { return err }
-	leaf_raw := leaf_key.public_key().bytes()
+	leaf_raw := leaf_key.public_key()!.bytes()
 	serial := fresh_serial() or { return err }
 
 	mut subj_content := []u8{}
@@ -143,7 +143,7 @@ pub fn generate_ca_signed_slh_dsa(leaf_opts CertGenOptions, leaf_key slh_dsa.Pri
 		spki, leaf_opts, ski, ca_ski, policy_exts(leaf_opts))
 	tbs_der := der_seq(tbs)
 
-	sig := slh_dsa.sign_deterministic(tbs_der, [], ca_key) or { return err }
+	sig := ca_key.sign(tbs_der, slh_dsa.SignerOpts{ deterministic: true }) or { return err }
 
 	mut cert_content := []u8{}
 	for b in tbs_der { cert_content << b }

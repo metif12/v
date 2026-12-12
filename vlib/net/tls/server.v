@@ -84,7 +84,7 @@ pub mut:
 	mlkem_dk512    mlkem.DecapsulationKey
 	mlkem_dk768    mlkem.DecapsulationKey
 	mlkem_dk1024   mlkem.DecapsulationKey
-	mlkem_variant  mlkem.MlKemVariant
+	mlkem_variant  mlkem.Kind
 	selected_group u16
 	// Ed25519 server credential (set when the leaf is Ed25519; x509
 	// support for the public half lives with the x509 agent).
@@ -417,7 +417,7 @@ fn parse_mldsa_private_key(der []u8, want mldsa.Kind) !mldsa.PrivateKey {
 
 // slh_dsa_alg_oid_matches reports whether an AlgorithmIdentifier value is
 // exactly the OID for the expected SLH-DSA parameter set with no parameters.
-fn slh_dsa_alg_oid_matches(alg_val []u8, want slh_dsa.ParameterSet) bool {
+fn slh_dsa_alg_oid_matches(alg_val []u8, want slh_dsa.Kind) bool {
 	return der_is_single_oid(alg_val, slh_dsa_sigalg_content(want))
 }
 
@@ -425,8 +425,8 @@ fn slh_dsa_alg_oid_matches(alg_val []u8, want slh_dsa.ParameterSet) bool {
 // OpenSSL encodes the privateKey OCTET STRING as the raw 4n-byte private
 // key (SK.seed || SK.prf || PK.seed || PK.root); there is no seed-only
 // form, so only the full-length encoding is accepted.
-fn parse_slh_dsa_private_key(der []u8, want slh_dsa.ParameterSet) !slh_dsa.PrivateKey {
-	p := slh_dsa.get_params(want)
+fn parse_slh_dsa_private_key(der []u8, want slh_dsa.Kind) !slh_dsa.PrivateKey {
+	_ = want.param_info()
 	tag, content, consumed := der_tlv(der)!
 	if tag != 0x30 || consumed != der.len {
 		return error('tls: expected SEQUENCE for SLH-DSA private key')
@@ -449,10 +449,10 @@ fn parse_slh_dsa_private_key(der []u8, want slh_dsa.ParameterSet) !slh_dsa.Priva
 	if ktag != 0x04 {
 		return error('tls: invalid PKCS#8 private key')
 	}
-	if inner.len != p.sk_len() {
+	if inner.len != want.private_key_size() {
 		return error('tls: invalid SLH-DSA private key length')
 	}
-	return slh_dsa.private_key_from_bytes(want, inner)
+	return slh_dsa.private_key_from_bytes(inner, want)
 }
 
 // select_cv_scheme picks the CertificateVerify scheme for a server key.
@@ -678,7 +678,7 @@ fn hrr_selected_group(group u16) []u8 {
 }
 
 // mlkem_variant_for_group maps a pure ML-KEM group to its variant.
-fn mlkem_variant_for_group(group u16) !mlkem.MlKemVariant {
+fn mlkem_variant_for_group(group u16) !mlkem.Kind {
 	if group == named_group_mlkem512 {
 		return .ml_kem_512
 	}
@@ -761,13 +761,14 @@ fn (mut s ServerHandshake) do_server_share(group u16, client_pub []u8) !([]u8, [
 		x_cpub := client_pub[..32].clone()
 		ek_bytes := client_pub[32..].clone()
 		x_shared := s.echd_priv.x25519(x_cpub)!
-		ct, ss := mlkem.encaps(mlkem.EncapsulationKey{ data: ek_bytes, variant: .ml_kem_768 })!
+		ek := mlkem.encapsulation_key_from_bytes(.ml_kem_768, ek_bytes)!
+		ct, ss := mlkem.encaps(ek)!
 		mut shared := []u8{}
 		shared << x_shared
 		shared << ss
 		mut hybrid_key := []u8{}
 		hybrid_key << xb
-		hybrid_key << ct.data
+		hybrid_key << ct
 		mut entry := []u8{}
 		entry << u8(group >> 8)
 		entry << u8(group)
@@ -779,17 +780,18 @@ fn (mut s ServerHandshake) do_server_share(group u16, client_pub []u8) !([]u8, [
 	if group == named_group_mlkem512 || group == named_group_mlkem768
 		|| group == named_group_mlkem1024 {
 		variant := mlkem_variant_for_group(group)!
-		want := mlkem.params_of(variant).ek_size
+		want := variant.encapsulation_key_size()
 		if client_pub.len != want {
 			return error('tls: bad ML-KEM key_share length')
 		}
-		ct, ss := mlkem.encaps(mlkem.EncapsulationKey{ data: client_pub.clone(), variant: variant })!
+		ek := mlkem.encapsulation_key_from_bytes(variant, client_pub)!
+		ct, ss := mlkem.encaps(ek)!
 		mut entry := []u8{}
 		entry << u8(group >> 8)
 		entry << u8(group)
-		entry << u8(ct.data.len >> 8)
-		entry << u8(ct.data.len)
-		entry << ct.data
+		entry << u8(ct.len >> 8)
+		entry << u8(ct.len)
+		entry << ct
 		return ss, entry
 	}
 	return error('tls: unsupported key_share group ${group}')

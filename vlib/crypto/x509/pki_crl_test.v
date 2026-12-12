@@ -318,7 +318,7 @@ fn test_pki_crl_mldsa() {
 // test_pki_crl_slh_dsa signs and verifies a CRL with an SLH-DSA CA.
 fn test_pki_crl_slh_dsa() {
 	now := time.now()
-	priv, _ := slh_dsa.keygen(.shake_128s) or { panic('keygen: ${err}') }
+	priv := slh_dsa.generate(.shake_128s) or { panic('keygen: ${err}') }
 	ca, _ := generate_self_signed_slh_dsa(CertGenOptions{
 		common_name:   'PKI SLH CA'
 		not_before:    now.add_days(-1)
