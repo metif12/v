@@ -40,6 +40,149 @@ fn self_test_shard_for_file(path string, count int) int {
 	return int(hash % u64(count))
 }
 
+struct SelfTestChunk {
+	key            string
+	files          []SelfTestShardFile
+	weight         int
+	needs_autofree bool
+}
+
+struct SelfTestShardFile {
+	path           string
+	source         string
+	weight         int
+	needs_autofree bool
+}
+
+struct SelfTestShardPlan {
+	assignments map[string]int
+	sources     map[string]string
+}
+
+// self_test_shards assigns `files`, every test file of the checkout below the tested
+// folders, to `count` shards. The runner batches internal tests by module
+// and directory. Tests with no module clause or an explicit `module main` use the
+// smaller program batch limit by default. Shards get whole chunks in
+// decreasing order of weight. The weight is normally the file count and includes
+// estimated runtime for instrumented tests. When sharing the autofree compiler, pin
+// its probes together and reserve the cost of building it once. All runners compute
+// the same assignment and keep the sources for their shard so the test session can reuse them.
+fn self_test_shards(files []string, shard SelfTestShard, estimate_cost bool, share_autofree bool) SelfTestShardPlan {
+	main_chunk_size := if testing.test_batch_size() > 1 { testing.test_batch_size() } else { 1 }
+	module_chunk_size := if testing.test_module_batch_size() > 1 {
+		testing.test_module_batch_size()
+	} else {
+		1
+	}
+	mut sorted := files.clone()
+	sorted.sort()
+	mut groups := map[string][]SelfTestShardFile{}
+	mut group_keys := []string{}
+	for file in sorted {
+		source := os.read_file(file) or { '' }
+		module_name := self_test_source_module(source)
+		group := if module_name in ['', 'main'] {
+			vtest.test_import_group(source)
+		} else {
+			''
+		}
+		key := os.dir(file[vroot.len + 1..]).replace('\\', '/') + '\n' + group + '\n' + module_name
+		if key !in groups {
+			group_keys << key
+		}
+		groups[key] << SelfTestShardFile{
+			path:           file
+			source:         source
+			weight:         if estimate_cost { testing.test_file_weight(source) } else { 1 }
+			needs_autofree: share_autofree && testing.test_file_starts_autofree_compiler(source)
+		}
+	}
+	mut chunks := []SelfTestChunk{}
+	for key in group_keys {
+		group := groups[key]
+		// The key ends with the declared module, which is empty for standalone tests.
+		key_module := key.all_after_last('\n')
+		chunk_size := if key_module in ['', 'main'] { main_chunk_size } else { module_chunk_size }
+		for start := 0; start < group.len; start += chunk_size {
+			end := if start + chunk_size < group.len { start + chunk_size } else { group.len }
+			files_in_chunk := group[start..end]
+			mut weight := 0
+			for file in files_in_chunk {
+				weight += file.weight
+			}
+			chunks << SelfTestChunk{
+				key:            '${key}#${start / chunk_size}'
+				files:          files_in_chunk
+				weight:         weight
+				needs_autofree: files_in_chunk.any(it.needs_autofree)
+			}
+		}
+	}
+	chunks.sort_with_compare(fn (a &SelfTestChunk, b &SelfTestChunk) int {
+		if a.needs_autofree != b.needs_autofree {
+			return if a.needs_autofree { -1 } else { 1 }
+		}
+		if a.weight != b.weight {
+			return b.weight - a.weight
+		}
+		return compare_strings(a.key, b.key)
+	})
+	mut loads := []int{len: shard.count}
+	if chunks.len > 0 && chunks[0].needs_autofree {
+		loads[0] = testing.test_unit_compiler_build_weight
+	}
+	mut assignments := map[string]int{}
+	mut sources := map[string]string{}
+	for chunk in chunks {
+		mut target := 0
+		if !chunk.needs_autofree {
+			for index in 1 .. shard.count {
+				if loads[index] < loads[target] {
+					target = index
+				}
+			}
+		}
+		loads[target] += chunk.weight
+		for file in chunk.files {
+			assignments[file.path] = target
+			if target == shard.index && file.source != '' {
+				sources[file.path] = file.source
+			}
+		}
+	}
+	return SelfTestShardPlan{
+		assignments: assignments
+		sources:     sources
+	}
+}
+
+// self_test_source_module returns the module declared in the test source, or '' if absent.
+fn self_test_source_module(source string) string {
+	// The clause comes before any code: read lines only up to the first other one.
+	mut start := 0
+	for start < source.len {
+		end := source.index_after_('\n', start)
+		line_end := if end < 0 { source.len } else { end }
+		clean := source[start..line_end].trim_space()
+		start = line_end + 1
+		if clean.len == 0 || clean.starts_with('//') || clean.starts_with('@[') {
+			continue
+		}
+		if clean.starts_with('module ') {
+			return clean.all_after('module ').all_before('//').trim_space()
+		}
+		break
+	}
+	return ''
+}
+
+// self_test_may_select reports whether a runner can select the file at `path` as a test
+// (see self_test_matches_filename) on some host.
+fn self_test_may_select(path string) bool {
+	name := os.file_name(path)
+	return name.ends_with('.v') && name.contains('_test.')
+}
+
 struct Config {
 	run_just_essential     bool   = '${os.getenv('VTEST_JUST_ESSENTIAL')}${os.getenv('VTEST_SANDBOXED_PACKAGING')}' != ''
 	is_musl_ci             bool   = os.getenv('V_CI_MUSL') != ''
@@ -300,7 +443,6 @@ const skip_on_ubuntu_musl = [
 	'vlib/net/quic/version_negotiation_test.v',
 	'vlib/db/pg_sqlite_consistency_test.v', // pg + sqlite dev headers pull in glibc-only sys/cdefs.h on musl-gcc
 	'vlib/db/sqlite/sqlite_test.v',
-	'vlib/v/gen/c/cached_interface_dispatch_test.v', // builds orm/row_mapping_conversion_test.v with clang, against the musl-only static sqlite
 	'vlib/db/sqlite/sqlite_orm_test.v',
 	'vlib/db/sqlite/sqlite_comptime_field_test.v',
 	'vlib/db/sqlite/sqlite_vfs_lowlevel_test.v',
@@ -382,6 +524,12 @@ const skip_dirs_on_ubuntu_musl = [
 	'vlib/sokol/sapp', // the sapp module includes sokol_app.h, which needs X11/Xlib.h
 	'vlib/gg/canvas',
 ]
+
+// FastC's tests compile and link its C output with direct `cc`/`clang` calls and
+// POSIX-only assumptions (no `-municode` for its `wmain`, `/` paths, ...). Until they
+// are ported, they are not run on Windows; fastc_ci.yml still checks that FastC builds
+// and runs a program there.
+const skip_dirs_on_windows = ['v/gen/fastc']
 
 fn Config.init(vargs []string, targs []string) !Config {
 	mut cfg := Config{}
@@ -483,19 +631,12 @@ fn main() {
 	}
 	mut vargs := os.args[1..args_idx].clone()
 	requested_args := os.split_args(os.getenv('VFLAGS')) or { panic(err) }
-	mut all_requested_args := requested_args.clone()
-	all_requested_args << vargs
-	strict_v3 := ('-new-compiler' in all_requested_args && '-old-compiler' !in all_requested_args)
-		|| os.getenv('V_MACOS_V3_NO_FALLBACK') == '1'
-	if strict_v3 {
-		// Apply environment flags to test compilation, without leaking a host C
-		// compiler choice into nested compiler invocations (for example FastC).
-		if vargs.len < requested_args.len || vargs[..requested_args.len] != requested_args {
-			vargs = requested_args.clone()
-			vargs << os.args[1..args_idx]
-		}
-		os.unsetenv('VFLAGS')
+	// Apply environment flags to test compilation without leaking them into nested builds.
+	if vargs.len < requested_args.len || vargs[..requested_args.len] != requested_args {
+		vargs = requested_args.clone()
+		vargs << os.args[1..args_idx]
 	}
+	os.unsetenv('VFLAGS')
 	targs := os.args#[args_idx + 1..]
 	cfg := Config.init(vargs, targs) or {
 		eprintln(err)
@@ -508,15 +649,30 @@ fn main() {
 	}
 	mut tpaths := map[string]bool{}
 	mut tpaths_ref := &tpaths
+	// Every test file of the checkout, whichever this host selects: what the shards
+	// are computed from (see self_test_shards).
+	mut shard_paths := []string{}
+	mut shard_paths_ref := &shard_paths
 	node_present := testing.is_node_present()
 	for dir in cfg.test_dirs {
-		os.walk(os.join_path(vroot, dir), fn [mut tpaths_ref, node_present] (p string) {
+		os.walk(os.join_path(vroot, dir), fn [mut tpaths_ref, mut shard_paths_ref, node_present] (p string) {
 			if self_test_matches_filename(p, node_present) {
 				unsafe {
 					tpaths_ref[p] = true
 				}
 			}
+			if self_test_may_select(p) && !p.contains('testdata' + os.path_separator) {
+				unsafe {
+					shard_paths_ref << p
+				}
+			}
 		})
+	}
+	shard_plan := if shard.count > 1 {
+		self_test_shards(shard_paths, shard, cfg.sanitize_memory || cfg.is_msan_compiler,
+			cfg.is_msan_compiler && !cfg.sanitize_memory)
+	} else {
+		SelfTestShardPlan{}
 	}
 	mut all_test_files := tpaths.keys()
 	if cfg.run_just_essential {
@@ -525,13 +681,20 @@ fn main() {
 	mut tsession := testing.new_test_session(vargs.map(self_test_argument(it)).join(' '), true)
 	tsession.exec_mode = .compile_and_run
 	tsession.files << all_test_files.filter(!it.contains('testdata' + os.path_separator)
-		&& (shard.count == 1 || self_test_shard_for_file(it, shard.count) == shard.index))
+		&& (shard.count == 1 || (shard_plan.assignments[it] or { self_test_shard_for_file(it, shard.count) }) == shard.index))
 	// The compiler tests have their own driver, so they are excluded from `v test-self`.
 	for test_dir in temporarily_disabled_self_test_vlib_dirs {
 		// `test_dir` is written with `/`; the test paths use the platform separator.
 		test_path := test_dir.replace('/', os.path_separator)
 		dir_fragment := '${os.path_separator}vlib${os.path_separator}${test_path}${os.path_separator}'
 		tsession.skip_files << tsession.files.filter(it.contains(dir_fragment))
+	}
+	$if windows {
+		for test_dir in skip_dirs_on_windows {
+			test_path := test_dir.replace('/', os.path_separator)
+			dir_fragment := '${os.path_separator}vlib${os.path_separator}${test_path}${os.path_separator}'
+			tsession.skip_files << tsession.files.filter(it.contains(dir_fragment))
+		}
 	}
 	if vtest.skip_ownership_autofree_tests() {
 		tsession.skip_files << tsession.files.filter(vtest.is_ownership_autofree_test(it))
@@ -582,7 +745,7 @@ fn main() {
 	}
 	tsession.skip_files = tsession.skip_files.map(os.abs_path)
 	tsession.session_start(title)
-	tsession.test()
+	tsession.test_with_sources(shard_plan.sources)
 	tsession.session_stop(title)
 	flush_stdout()
 	if tsession.benchmark.nfail > 0 {

@@ -6,7 +6,16 @@ import v.parser
 
 // The layouts are compared with a compiled program. A Windows `clang` usually targets the
 // MSVC ABI, which V cannot build Windows programs with, so use the MinGW gcc there.
-const layout_c_compiler = $if windows { 'gcc' } $else { 'clang' }
+// GCC provides the same host ABI comparison when Clang is not installed.
+const layout_c_compiler = choose_layout_c_compiler()
+
+fn choose_layout_c_compiler() string {
+	$if windows {
+		return 'gcc'
+	}
+	if _ := os.find_abs_path_of_executable('clang') { return 'clang' }
+	return 'gcc'
+}
 
 fn test_eval_match_byte_constant_uses_its_value() {
 	mut e := create()
@@ -567,8 +576,7 @@ fn assert_eval_sizeof_matches_compiler(code string) {
 	source := os.join_path(dir, 'main.v')
 	executable := os.join_path(dir, 'layout')
 	os.write_file(source, code) or { panic(err) }
-	compiled := os.exec([@VEXE, '-new-compiler', '-gc', 'none', '-cc', layout_c_compiler, '-o',
-		executable, source])
+	compiled := os.exec([@VEXE, '-gc', 'none', '-cc', layout_c_compiler, '-o', executable, source])
 	assert compiled.exit_code == 0, compiled.output
 	result := os.exec([executable])
 	assert result.exit_code == 0, result.output
@@ -702,8 +710,7 @@ fn main() {
 	}
 	os.write_file(main_file, compiled_main) or { panic(err) }
 	executable := os.join_path(dir, 'layout')
-	compiled := os.exec([@VEXE, '-new-compiler', '-gc', 'none', '-cc', layout_c_compiler, '-o',
-		executable, dir])
+	compiled := os.exec([@VEXE, '-gc', 'none', '-cc', layout_c_compiler, '-o', executable, dir])
 	assert compiled.exit_code == 0, compiled.output
 	result := os.exec([executable])
 	assert result.exit_code == 0, result.output

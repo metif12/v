@@ -130,10 +130,25 @@ const reserved_words = {
 	'far':      true
 	'pascal':   true
 	'cdecl':    true
+	// rpcndr.h defines these as the types `char` and `__int64`.
+	'small':    true
+	'hyper':    true
 	// windef.h defines these as function-like macros, which reject a one-argument
 	// declaration (`double min(Tree* tree)`) or a two-argument definition.
 	'min':      true
 	'max':      true
+	// POSIX <netdb.h>/<netinet/in.h> and Windows <winsock2.h>/<ws2tcpip.h>
+	// define these as object-like member-access macros (`h_addr_list[0]`, etc.).
+	'h_addr':   true
+	's6_addr':  true
+	// Windows <inaddr.h> (via <winsock.h>/<winsock2.h>) defines these `struct in_addr`
+	// member-access macros (`s_imp` is `S_un.S_un_w.s_w2`, etc.).
+	's_addr':   true
+	's_host':   true
+	's_net':    true
+	's_imp':    true
+	's_impno':  true
+	's_lh':     true
 	// GNU C modes predefine these as macros (`linux` on Linux, `unix` on Unix).
 	'unix':     true
 	'linux':    true
@@ -160,6 +175,8 @@ const libc_collisions = {
 	'clock':        true
 	'connect':      true
 	'cos':          true
+	// <stdlib.h>, which Windows units reach through <immintrin.h>.
+	'div':          true
 	'drem':         true
 	'dup2':         true
 	'execlp':       true
@@ -253,7 +270,8 @@ pub fn c_name(name string) string {
 	// The collision sets contain only short names; longer identifiers cannot match.
 	if (n.len <= max_c_collision_name_len && (n in reserved_words || n in libc_collisions))
 		|| is_string_literal_symbol(n) {
-		if n in ['near', 'far', 'pascal', 'cdecl', 'min', 'max'] {
+		if n in ['near', 'far', 'pascal', 'cdecl', 'small', 'hyper', 'min', 'max', 'h_addr', 's6_addr',
+			's_addr', 's_host', 's_net', 's_imp', 's_impno', 's_lh'] {
 			return '${internal_symbol_c_prefix}macro_${n}'
 		}
 		if name.contains('@') {
