@@ -164,7 +164,7 @@ pub fn run(options Options) !Report {
 				continue
 			}
 			exe := os.join_path(job_dir,
-				'${safe_name(workload.name)}_${safe_name(backend.name)}${exe_suffix()}')
+				'${safe_name(workload.name)}_${safe_name(backend.name)}${backend.output_suffix}')
 			compile(vbin, backend, src, exe, options.timeout_ms) or {
 				variants << Variant{
 					backend:     backend
@@ -185,7 +185,8 @@ pub fn run(options Options) !Report {
 				if variants[i].skipped {
 					continue
 				}
-				_ := run_once(variants[i].exe, arg, options.timeout_ms) or {
+				_ := run_once(run_args(vbin, variants[i].exe, variants[i].backend.runtime, arg),
+					options.timeout_ms) or {
 					variants[i].skipped = true
 					variants[i].skip_reason = 'warmup failed: ${err}'
 					''
@@ -199,7 +200,8 @@ pub fn run(options Options) !Report {
 					continue
 				}
 				sw := time.new_stopwatch()
-				out := run_once(variants[i].exe, arg, options.timeout_ms) or {
+				out := run_once(run_args(vbin, variants[i].exe, variants[i].backend.runtime, arg),
+					options.timeout_ms) or {
 					variants[i].skipped = true
 					variants[i].skip_reason = 'run failed: ${err}'
 					''
@@ -257,8 +259,9 @@ pub fn run(options Options) !Report {
 			speedup := if baseline_median > 0 && med > 0 { baseline_median / med } else { 0 }
 			speedup_low, speedup_high := bootstrap_ci_median(speedups, options.resamples,
 				options.seed)
-			mut measurements := collect_measurements(variants[i].exe, arg, metrics,
-				options.timeout_ms, job_dir, '${workload.name}_${variants[i].backend.name}', tools) or {
+			mut measurements := collect_measurements(variants[i].exe,
+				variants[i].backend.runtime, arg, metrics, options.timeout_ms, job_dir,
+				'${workload.name}_${variants[i].backend.name}', tools) or {
 				notes << '${workload.name}/${variants[i].spec}: ${err}'
 				[]Measurement{}
 			}
@@ -354,8 +357,17 @@ fn compile(vbin string, backend Backend, src string, exe string, timeout_ms int)
 	}
 }
 
-fn run_once(exe string, arg string, timeout_ms int) !string {
-	res := util.exec_with_timeout([exe, arg], timeout_ms) or {
+// run_args builds the command that executes one variant.
+fn run_args(vbin string, exe string, runtime BackendRuntime, arg string) []string {
+	return match runtime {
+		.executable { [exe, arg] }
+		.wasm { [vbin, 'wasm', exe, arg] }
+		.node { ['node', exe, arg] }
+	}
+}
+
+fn run_once(args []string, timeout_ms int) !string {
+	res := util.exec_with_timeout(args, timeout_ms) or {
 		return error('timed out after ${timeout_ms} ms')
 	}
 	if res.exit_code != 0 {
@@ -378,36 +390,42 @@ fn checksum_of(output string) !string {
 	return error('no checksum= line in workload output')
 }
 
-fn collect_measurements(exe string, arg string, metrics []string, timeout_ms int, job_dir string, tag string, tools ToolAvailability) ![]Measurement {
+fn collect_measurements(exe string, runtime BackendRuntime, arg string, metrics []string, timeout_ms int, job_dir string, tag string, tools ToolAvailability) ![]Measurement {
 	mut measurements := []Measurement{}
 	if 'size' in metrics {
+		mut sized := []Measurement{}
 		if tools.size {
 			res := util.exec_with_timeout(['size', exe], timeout_ms) or {
 				return error('size timed out after ${timeout_ms} ms')
 			}
 			if res.exit_code == 0 {
-				measurements << parse_size_output(res.output)
+				sized = parse_size_output(res.output)
 			}
 		}
-		if measurements.len == 0 && tools.objdump {
+		if sized.len == 0 && tools.objdump {
 			res := util.exec_with_timeout(['objdump', '-h', exe], timeout_ms) or {
 				return error('objdump timed out after ${timeout_ms} ms')
 			}
 			if res.exit_code == 0 {
-				measurements << parse_objdump_sections(res.output)
+				sized = parse_objdump_sections(res.output)
 			}
 		}
-		if measurements.len == 0 {
-			measurements << Measurement{
+		if sized.len == 0 {
+			// A wasm or js artifact is not an object file; its file size is
+			// still a useful code-size proxy.
+			sized << Measurement{
 				kind:   .code_size
 				value:  f64(os.file_size(exe))
 				unit:   'bytes'
 				source: 'file'
 			}
 		}
+		measurements << sized
 	}
 	needs_simulation := ('instructions' in metrics) || ('cache' in metrics) || ('branch' in metrics)
-	use_cachegrind := needs_simulation && tools.valgrind
+	// Simulated and hardware counters describe a native process. For wasm and
+	// js the measured process would be the runtime, not the generated code.
+	use_cachegrind := needs_simulation && tools.valgrind && runtime == .executable
 	if use_cachegrind {
 		log_file := os.join_path(job_dir, '${tag}.cachegrind.log')
 		out_file := os.join_path(job_dir, '${tag}.cachegrind.out')
@@ -426,7 +444,8 @@ fn collect_measurements(exe string, arg string, metrics []string, timeout_ms int
 			measurements << parse_cachegrind_summary(log)
 		}
 	}
-	if tools.perf && ('ipc' in metrics || (needs_simulation && !use_cachegrind)) {
+	if runtime == .executable && tools.perf
+		&& ('ipc' in metrics || (needs_simulation && !use_cachegrind)) {
 		perf_file := os.join_path(job_dir, '${tag}.perf.csv')
 		res := util.exec_with_timeout([
 			'perf',

@@ -49,6 +49,9 @@ workload. `--runs` and `--warmup` control the timing protocol.
 | `c:gcc` | C backend with gcc |
 | `c:gcc:prod` | gcc with V's `-prod` flags |
 | `c:gcc:o2` | gcc with `-cflags -O2` |
+| `fastc` | FastC backend, with an optional `:prod` profile |
+| `wasm` | WASM backend, run through the bundled `v wasm` interpreter |
+| `js` | JS backend, run with node (workloads using `os.args` will not compile) |
 | `amd64` / `arm64` | native backend, with an optional `:prod` profile |
 
 Unsupported backends are reported as skipped with a reason instead of failing
@@ -69,6 +72,15 @@ arm64 Linux and macOS.
 The report marks simulated measurements. With both tools installed, Cachegrind collects
 instructions and misses, and `perf` supplies IPC when requested. Hardware counters may be
 unavailable on hosted runners. A missing measurement does not imply a zero count.
+
+Cache, branch and instruction counters only describe a native executable; for
+`wasm` and `js` the harness reports time and the artifact file size instead.
+
+The workloads read their size from `os.args`, which limits the current matrix
+in this tree: FastC's parser rejects part of `vlib/os`, the wasm `os` module
+has no `os.args`, and the JS backend supports only literal `println`. Those
+backends are still listed and measured when they can compile a workload, and
+otherwise appear as a skip with the compiler's reason.
 
 ## Statistical protocol
 

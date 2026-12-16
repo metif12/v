@@ -26,13 +26,22 @@ pub mut:
 	filters    []string
 }
 
-// Backend is one compilation target: a display name and the V flags that
-// select it.
+// BackendRuntime says how a compiled artifact is executed.
+pub enum BackendRuntime {
+	executable // run the binary directly
+	wasm       // run through `v wasm <file>`
+	node       // run through `node <file>`
+}
+
+// Backend is one compilation target: a display name, the V flags that select
+// it, how its output runs and the suffix of that output.
 pub struct Backend {
 pub:
-	name   string
-	spec   string
-	vflags []string
+	name          string
+	spec          string
+	vflags        []string
+	runtime       BackendRuntime = .executable
+	output_suffix string
 }
 
 // Workload is one entry of the manifest.
@@ -50,8 +59,29 @@ pub:
 	workloads []Workload
 }
 
-// parse_backend turns a backend spec such as `c:gcc:o2` or `amd64:prod` into
-// a name and the V compiler flags that select it.
+const known_profiles = ['prod', 'debug', 'o2', 'o3']
+
+struct ProfileFlags {
+	suffix string
+	flags  []string
+}
+
+// profile_flags translates one profile token into a name suffix and compiler
+// flags.
+fn profile_flags(profile string, spec string) !ProfileFlags {
+	return match profile {
+		'' { ProfileFlags{} }
+		'prod' { ProfileFlags{ suffix: '-prod', flags: ['-prod'] } }
+		'debug' { ProfileFlags{ suffix: '-debug' } }
+		'o2' { ProfileFlags{ suffix: '-o2', flags: ['-cflags', '-O2'] } }
+		'o3' { ProfileFlags{ suffix: '-o3', flags: ['-cflags', '-O3'] } }
+		else { return error('unknown profile `${profile}` in `${spec}`') }
+	}
+}
+
+// parse_backend turns a backend spec such as `c:gcc:o2`, `fastc:prod`,
+// `wasm:prod` or `amd64` into a name, V compiler flags, a runtime and the
+// output suffix.
 pub fn parse_backend(spec string) !Backend {
 	parts := spec.split(':')
 	if parts.len == 0 || parts[0] == '' {
@@ -63,69 +93,73 @@ pub fn parse_backend(spec string) !Backend {
 			mut flags := ['-b', 'c']
 			mut name := 'c'
 			mut first_profile := 1
-			if parts.len > 1 && parts[1] != '' && parts[1] !in ['prod', 'debug', 'o2', 'o3'] {
+			if parts.len > 1 && parts[1] != '' && parts[1] !in known_profiles {
 				flags << '-cc'
 				flags << parts[1]
 				name += '-${parts[1]}'
 				first_profile = 2
 			}
 			for profile in parts[first_profile..] {
-				match profile {
-					'' {}
-					'prod' {
-						flags << '-prod'
-						name += '-prod'
-					}
-					'debug' {
-						name += '-debug'
-					}
-					'o2' {
-						flags << '-cflags'
-						flags << '-O2'
-						name += '-o2'
-					}
-					'o3' {
-						flags << '-cflags'
-						flags << '-O3'
-						name += '-o3'
-					}
-					else {
-						return error('unknown C profile `${profile}` in `${spec}`')
-					}
-				}
+				parsed := profile_flags(profile, spec)!
+				name += parsed.suffix
+				flags << parsed.flags
 			}
 			return Backend{
-				name:   name
-				spec:   spec
-				vflags: flags
+				name:          name
+				spec:          spec
+				vflags:        flags
+				output_suffix: exe_suffix()
 			}
 		}
-		'amd64', 'arm64' {
+		'fastc', 'amd64', 'arm64' {
 			mut flags := ['-b', base]
 			mut name := base
 			for profile in parts[1..] {
-				match profile {
-					'' {}
-					'prod' {
-						flags << '-prod'
-						name += '-prod'
-					}
-					'debug' {
-						name += '-debug'
-					}
-					else {
-						return error('unknown native profile `${profile}` in `${spec}`')
-					}
-				}
+				parsed := profile_flags(profile, spec)!
+				name += parsed.suffix
+				flags << parsed.flags
 			}
 			return Backend{
-				name:   name
-				spec:   spec
-				vflags: flags
+				name:          name
+				spec:          spec
+				vflags:        flags
+				output_suffix: exe_suffix()
+			}
+		}
+		'wasm' {
+			mut flags := ['-b', 'wasm']
+			mut name := 'wasm'
+			for profile in parts[1..] {
+				parsed := profile_flags(profile, spec)!
+				name += parsed.suffix
+				flags << parsed.flags
+			}
+			return Backend{
+				name:          name
+				spec:          spec
+				vflags:        flags
+				runtime:       .wasm
+				output_suffix: '.wasm'
+			}
+		}
+		'js' {
+			mut flags := ['-b', 'js']
+			mut name := 'js'
+			for profile in parts[1..] {
+				parsed := profile_flags(profile, spec)!
+				name += parsed.suffix
+				flags << parsed.flags
+			}
+			return Backend{
+				name:          name
+				spec:          spec
+				vflags:        flags
+				runtime:       .node
+				output_suffix: '.js'
 			}
 		}
 		else {
-			return error('unknown backend `${base}`; use c, amd64 or arm64')
+			return error('unknown backend `${base}`; use c, fastc, amd64, arm64, wasm or js')
 		}
 	}
 }
@@ -135,7 +169,13 @@ pub fn parse_backend(spec string) !Backend {
 pub fn backend_supported(spec string) (bool, string) {
 	base := spec.split(':')[0]
 	match base {
-		'c' {
+		'c', 'fastc', 'wasm' {
+			return true, ''
+		}
+		'js' {
+			_ := os.find_abs_path_of_executable('node') or {
+				return false, 'node is not on PATH'
+			}
 			return true, ''
 		}
 		'amd64' {
