@@ -342,7 +342,7 @@ fn drive_to_established(own_params QuicTransportParameters, peer_params QuicTran
 	sh_datagram := build_fake_long_header_packet(.initial, c.scid, server_initial_scid, 0, sh_payload, c.initial_keys_server)!
 	result1 := c.poll(sh_datagram.bytes, now)!
 	assert result1.events.len == 0
-	assert c.handshake.state() == .wait_encrypted_extensions
+	assert c.client_handshake().state() == .wait_encrypted_extensions
 	now += 10
 
 	// --- Deliver EncryptedExtensions as a real, protected Handshake packet ---
@@ -355,14 +355,14 @@ fn drive_to_established(own_params QuicTransportParameters, peer_params QuicTran
 	ee_datagram := build_fake_long_header_packet(.handshake, c.scid, server_initial_scid, 0, ee_payload, hs_keys_server)!
 	result2 := c.poll(ee_datagram.bytes, now)!
 	assert result2.events.len == 0
-	assert c.handshake.state() == .wait_certificate
+	assert c.client_handshake().state() == .wait_certificate
 	now += 10
 
 	// --- Certificate + CertificateVerify: direct API, not over the wire (see doc comment below) ---
 	server_der := conn_test_pem_to_der(conn_test_cert_pem)
 	cert_framed := conn_test_build_fake_certificate(server_der)!
 	cert_msg, _ := parse_handshake_message(cert_framed)!
-	c.handshake.process_certificate_or_request(cert_msg, cert_framed) or {
+	c.client_handshake().process_certificate_or_request(cert_msg, cert_framed) or {
 		// Expected: this repo's test cert is self-signed, so trust
 		// validation fails -- matches tls13_handshake_test.v's own
 		// documented, accepted limitation. The transcript is still
@@ -370,28 +370,28 @@ fn drive_to_established(own_params QuicTransportParameters, peer_params QuicTran
 	}
 	real_chain := mbedtls.build_certificate_chain([server_der])!
 	unsafe {
-		c.handshake.verified_chain = &VerifiedCertificateChain{
+		c.client_handshake().verified_chain = &VerifiedCertificateChain{
 			chain: real_chain
 		}
 	}
-	c.handshake.certificate_transcript_hash = c.handshake.transcript_hash()
-	c.handshake.state = .wait_certificate_verify
+	c.client_handshake().certificate_transcript_hash = c.client_handshake().transcript_hash()
+	c.client_handshake().state = .wait_certificate_verify
 
-	signed_content := certificate_verify_signed_content(.server, c.handshake.certificate_transcript_hash)
+	signed_content := certificate_verify_signed_content(.server, c.client_handshake().certificate_transcript_hash)
 	sig := conn_test_sign_certificate_verify(signed_content)!
 	cv_framed := conn_test_build_fake_certificate_verify(sig_scheme_rsa_pss_rsae_sha256, sig)!
 	cv_msg, _ := parse_handshake_message(cv_framed)!
-	c.handshake.process_certificate_verify(cv_msg, cv_framed)!
-	assert c.handshake.state() == .wait_finished
+	c.client_handshake().process_certificate_verify(cv_msg, cv_framed)!
+	assert c.client_handshake().state() == .wait_finished
 
 	// --- Deliver Finished as a real, protected Handshake packet ---
-	finished_verify_data := compute_finished_verify_data(server_handshake_secrets.server_secret, c.handshake.transcript_hash())!
+	finished_verify_data := compute_finished_verify_data(server_handshake_secrets.server_secret, c.client_handshake().transcript_hash())!
 	finished_framed := encode_handshake_message(.finished, finished_verify_data)!
 	finished_payload := encode_crypto_frame(u64(ee_framed.len), finished_framed)!
 	finished_datagram := build_fake_long_header_packet(.handshake, c.scid, server_initial_scid, 1, finished_payload, hs_keys_server)!
 	result3 := c.poll(finished_datagram.bytes, now)!
 	assert result3.events.len == 0
-	assert c.handshake.state() == .connected
+	assert c.client_handshake().state() == .connected
 	now += 10
 
 	// --- Fake server: deliver HANDSHAKE_DONE over a real 1-RTT packet ---
@@ -428,7 +428,7 @@ fn test_dial_produces_a_valid_padded_initial_datagram() {
 		transport_parameters: QuicTransportParameters{}
 	}, u64(0))!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert dg.bytes.len >= min_initial_datagram_size
 	assert c.state() == .handshaking
@@ -464,7 +464,7 @@ fn test_dial_produces_a_valid_padded_initial_datagram() {
 fn test_full_handshake_reaches_confirmed_over_fake_transport() {
 	mut c, _, _ := drive_to_established(QuicTransportParameters{}, QuicTransportParameters{})!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.handshake_completion_is_complete()
 	assert c.app_write_keys != none
@@ -492,7 +492,7 @@ fn (c &QuicConn) handshake_completion_is_complete() bool {
 fn test_stream_write_read_round_trip_over_fake_transport() {
 	mut c, server_initial_scid, mut now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	stream_id := c.open_stream(true)!
@@ -543,7 +543,7 @@ fn test_open_stream_respects_peer_max_streams_and_streams_blocked() {
 	mut c, server_initial_scid, mut now :=
 		drive_to_established(own_params, restrictive_peer_params)!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	c.open_stream(true) or { assert err.msg().contains('STREAM_LIMIT') }
@@ -582,7 +582,7 @@ fn test_open_stream_respects_peer_max_streams_and_streams_blocked() {
 fn test_close_sends_connection_close_and_transitions_to_closing() {
 	mut c, server_initial_scid, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	c.close(42, 'bye')
@@ -626,7 +626,7 @@ fn test_close_before_one_rtt_keys_downgrades_to_transport_connection_close() {
 		transport_parameters: QuicTransportParameters{}
 	}, now)!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert initial_dg.bytes.len >= min_initial_datagram_size
 
@@ -662,7 +662,7 @@ fn test_close_before_one_rtt_keys_downgrades_to_transport_connection_close() {
 	ee_datagram := build_fake_long_header_packet(.handshake, c.scid, server_initial_scid, 0, ee_payload, hs_keys_server)!
 	result2 := c.poll(ee_datagram.bytes, now)!
 	assert result2.events.len == 0
-	assert c.handshake.state() == .wait_certificate
+	assert c.client_handshake().state() == .wait_certificate
 	assert c.app_write_keys == none // still pre-1-RTT -- the window this bug lives in
 
 	now += 10
@@ -699,7 +699,7 @@ fn test_close_before_one_rtt_keys_downgrades_to_transport_connection_close() {
 fn test_non_ack_eliciting_packet_does_not_elicit_an_ack() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	read_keys := c.app_read_keys or { panic('unreachable: established asserts this') }
@@ -717,7 +717,7 @@ fn test_non_ack_eliciting_packet_does_not_elicit_an_ack() {
 // 9002's on_ack_received contract (its own doc comment: "ack_delay_exponent
 // is the PEER's own ack_delay_exponent transport parameter") -- conn.v's
 // handle_ack_frame passed the bare frame.v default_ack_delay_exponent
-// constant (3) instead of c.handshake.peer_transport_parameters.
+// constant (3) instead of c.client_handshake().peer_transport_parameters.
 // ack_delay_exponent, so any peer advertising a non-default value (legal up
 // to 20 per RFC 9000 §18.2) had every one of its ACK Delay fields
 // misinterpreted, corrupting the smoothed_rtt/rttvar the PTO timer is built
@@ -733,7 +733,7 @@ fn test_handle_ack_frame_uses_peer_advertised_ack_delay_exponent() {
 	peer_params.ack_delay_exponent = 12
 	mut c, _, now := drive_to_established(generous_transport_params(), peer_params)!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	// First RTT sample -- seeds has_sample; RttEstimator.update's
@@ -796,7 +796,7 @@ fn test_handle_ack_frame_uses_peer_advertised_ack_delay_exponent() {
 fn test_client_follows_server_initiated_key_update() {
 	mut c, server_initial_scid, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	read_keys := c.app_read_keys or { panic('unreachable: established asserts this') }
@@ -843,7 +843,7 @@ fn test_client_follows_server_initiated_key_update() {
 fn test_peer_connection_close_enters_draining() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	read_keys := c.app_read_keys or { panic('unreachable: established asserts this') }
@@ -897,7 +897,7 @@ fn test_closing_deadline_not_extended_by_peer_close_while_already_closing() {
 	mut c, _, now0 :=
 		drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	c.close(1, 'bye')
@@ -951,7 +951,7 @@ fn test_idle_timeout_mechanism_fires_after_configured_window() {
 	peer_params.max_idle_timeout = 5000
 	mut c, _, mut now := drive_to_established(own_params, peer_params)!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	// Genuinely idle (nothing received or sent since establishment) and
@@ -990,7 +990,7 @@ fn test_idle_timeout_mechanism_fires_after_configured_window() {
 fn test_process_one_rtt_packet_resets_idle_timer_on_receive() {
 	mut c, _, mut now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	read_keys := c.app_read_keys or { panic('unreachable: established asserts this') }
@@ -1025,7 +1025,7 @@ fn test_process_one_rtt_packet_resets_idle_timer_on_receive() {
 fn test_handshake_done_rejected_when_role_is_server() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.role = .server
 
@@ -1053,7 +1053,7 @@ fn test_handshake_done_rejected_when_role_is_server() {
 fn test_discarded_initial_keys_reject_further_packets() {
 	mut c, server_initial_scid, mut now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.initial_keys_discarded
 
@@ -1082,7 +1082,7 @@ fn test_discarded_initial_keys_reject_further_packets() {
 fn test_discarded_handshake_keys_reject_further_packets() {
 	mut c, server_initial_scid, mut now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.handshake_keys_discarded
 	hs_keys_server := c.handshake_keys_server or {
@@ -1121,7 +1121,7 @@ fn test_wrong_destination_cid_rejected_on_long_header() {
 		transport_parameters: QuicTransportParameters{}
 	}, u64(0))!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert initial_dg.bytes.len >= min_initial_datagram_size
 	assert c.peer_scid.len == 0
@@ -1138,7 +1138,7 @@ fn test_wrong_destination_cid_rejected_on_long_header() {
 	result := c.poll(forged_datagram.bytes, u64(10))!
 	assert result.events.len == 0
 	assert c.peer_scid.len == 0
-	assert c.handshake.state() == .wait_server_hello
+	assert c.client_handshake().state() == .wait_server_hello
 }
 
 // test_wrong_destination_cid_rejected_on_short_header is the 1-RTT sibling of
@@ -1148,7 +1148,7 @@ fn test_wrong_destination_cid_rejected_on_long_header() {
 fn test_wrong_destination_cid_rejected_on_short_header() {
 	mut c, _, mut now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	read_keys := c.app_read_keys or { panic('unreachable: established asserts this') }
@@ -1197,7 +1197,7 @@ fn test_wrong_source_cid_rejected_after_peer_scid_established() {
 		transport_parameters: QuicTransportParameters{}
 	}, u64(0))!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert initial_dg.bytes.len >= min_initial_datagram_size
 
@@ -1263,7 +1263,7 @@ fn test_compute_next_timeout_includes_closing_deadline() {
 		transport_parameters: QuicTransportParameters{}
 	}, u64(0))!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	anti_deadlock_test_ack(mut c, .initial)
 	// Before the server validates the address the anti-deadlock PTO stays
@@ -1291,7 +1291,7 @@ fn test_compute_next_timeout_includes_closing_deadline() {
 fn test_write_stream_on_auto_created_sibling_stream_is_not_stuck() {
 	mut c, server_initial_scid, mut now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 
 	// Server-initiated bidi stream ids are 1, 5, 9, ... (base 1, step 4).
@@ -1352,14 +1352,14 @@ fn test_negotiated_alpn_is_none_before_established_and_selected_value_after() {
 		transport_parameters: QuicTransportParameters{}
 	}, u64(0))!
 	defer {
-		fresh.handshake.free()
+		fresh.free_client_handshake()
 	}
 	assert fresh.state() == .handshaking
 	assert fresh.negotiated_alpn() == none
 
 	mut c, _, _ := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.negotiated_alpn()? == 'h3'
 }
@@ -1377,7 +1377,7 @@ fn test_negotiated_alpn_is_none_before_established_and_selected_value_after() {
 fn test_peer_stream_opened_never_fires_for_a_locally_opened_stream() {
 	mut c, server_initial_scid, mut now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	stream_id := c.open_stream(true)!
 	c.write_stream(stream_id, 'hello from client'.bytes(), true)!
@@ -1408,7 +1408,7 @@ fn test_peer_stream_opened_never_fires_for_a_locally_opened_stream() {
 fn test_peer_stream_opened_survives_reordering_past_an_auto_created_filler() {
 	mut c, _, mut now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	read_keys := c.app_read_keys or { panic('unreachable: established asserts this') }
 	server_app_keys := read_keys.current_keys
@@ -1443,7 +1443,7 @@ fn test_peer_stream_opened_survives_reordering_past_an_auto_created_filler() {
 fn test_peer_stream_opened_fires_from_a_bare_reset_stream_frame() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	read_keys := c.app_read_keys or { panic('unreachable: established asserts this') }
 	server_app_keys := read_keys.current_keys
@@ -1466,7 +1466,7 @@ fn test_peer_stream_opened_fires_from_a_bare_reset_stream_frame() {
 fn test_stream_recv_status_reports_all_three_terminal_states() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.stream_recv_status(1) == none // never seen at all
 
@@ -1551,7 +1551,7 @@ fn test_discarding_initial_keys_removes_their_bytes_in_flight() {
 		transport_parameters: QuicTransportParameters{}
 	}, u64(0))!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.congestion_control.bytes_in_flight > 0, 'the ClientHello is in flight'
 	c.loss_detection.pto_count = 2
@@ -1568,7 +1568,7 @@ fn test_discarding_initial_keys_removes_their_bytes_in_flight() {
 fn test_established_connection_counts_only_one_rtt_packets_in_flight() {
 	mut c, _, _ := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.initial_keys_discarded && c.handshake_keys_discarded
 	assert c.loss_detection.handshake.sent_packets.len == 0
@@ -1587,7 +1587,7 @@ fn test_retry_resets_congestion_and_loss_recovery_state() {
 		transport_parameters: QuicTransportParameters{}
 	}, u64(0))!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.loss_detection.pto_count = 1
 	mut retry := [u8(0xf0), 0, 0, 0, 1, u8(c.scid.len)]
@@ -1612,7 +1612,7 @@ fn test_retry_resets_congestion_and_loss_recovery_state() {
 fn test_ack_ranges_are_kept_until_the_ack_carrying_them_is_acknowledged() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	read_keys := c.app_read_keys or { panic('unreachable: established asserts this') }
 	keys := read_keys.current_keys
@@ -1670,7 +1670,7 @@ fn test_ack_ranges_are_kept_until_the_ack_carrying_them_is_acknowledged() {
 fn test_duplicate_one_rtt_packet_is_discarded() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	read_keys := c.app_read_keys or { panic('unreachable: established asserts this') }
 	datagram := build_fake_one_rtt_packet(c.scid, conn_test_next_app_pn(c), ack_test_ping,
@@ -1696,7 +1696,7 @@ fn test_duplicate_initial_packet_is_discarded() {
 		transport_parameters: QuicTransportParameters{}
 	}, u64(0))!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	datagram := build_fake_long_header_packet(.initial, c.scid, [u8(0xaa), 0xbb, 0xcc, 0xdd],
 		0, ack_test_ping, c.initial_keys_server)!
@@ -1718,7 +1718,7 @@ fn test_duplicate_handshake_packet_is_discarded() {
 		transport_parameters: QuicTransportParameters{}
 	}, u64(0))!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	server_scid := [u8(0xaa), 0xbb, 0xcc, 0xdd]
 	server_pub, server_priv := ecdsa.generate_key(nid: .prime256v1)!
@@ -1799,7 +1799,7 @@ fn cid_test_sent_frames(mut c QuicConn, result PollResult) ![]QuicFrame {
 fn test_new_connection_id_from_server_is_accepted() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	old_dcid := c.dcid.clone()
 	result := cid_test_send(mut c, cid_test_new_connection_id(1, 0, [u8(9), 9, 9, 9, 9, 9, 9, 9],
@@ -1814,7 +1814,7 @@ fn test_new_connection_id_from_server_is_accepted() {
 fn test_new_connection_id_retire_prior_to_switches_dcid_and_retires_old() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	new_cid := [u8(7), 7, 7, 7, 7, 7, 7, 7]
 	result := cid_test_send(mut c, cid_test_new_connection_id(1, 1, new_cid, cid_test_token(2)),
@@ -1832,7 +1832,7 @@ fn test_new_connection_id_retire_prior_to_switches_dcid_and_retires_old() {
 fn test_new_connection_id_over_limit_is_connection_id_limit_error() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	mut payload := cid_test_new_connection_id(1, 0, [u8(1), 1, 1, 1], cid_test_token(3))
 	payload << cid_test_new_connection_id(2, 0, [u8(2), 2, 2, 2], cid_test_token(4))
@@ -1847,7 +1847,7 @@ fn test_new_connection_id_honours_advertised_limit_above_default() {
 	own.active_connection_id_limit = 4
 	mut c, _, now := drive_to_established(own, generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	mut payload := cid_test_new_connection_id(1, 0, [u8(1), 1, 1, 1], cid_test_token(3))
 	payload << cid_test_new_connection_id(2, 0, [u8(2), 2, 2, 2], cid_test_token(4))
@@ -1865,7 +1865,7 @@ fn test_new_connection_id_honours_advertised_limit_above_default() {
 fn test_new_connection_id_sequence_reuse_and_retransmission() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	first := cid_test_new_connection_id(1, 0, [u8(5), 5, 5, 5], cid_test_token(5))
 	r1 := cid_test_send(mut c, first, now)!
@@ -1882,7 +1882,7 @@ fn test_new_connection_id_sequence_reuse_and_retransmission() {
 fn test_new_connection_id_same_sequence_different_token_is_protocol_violation() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	cid := [u8(5), 5, 5, 5]
 	r1 := cid_test_send(mut c, cid_test_new_connection_id(1, 0, cid, cid_test_token(5)), now)!
@@ -1896,7 +1896,7 @@ fn test_new_connection_id_same_sequence_different_token_is_protocol_violation() 
 fn test_new_connection_id_known_cid_under_new_sequence_is_protocol_violation() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	cid := [u8(5), 5, 5, 5]
 	r1 := cid_test_send(mut c, cid_test_new_connection_id(1, 0, cid, cid_test_token(5)), now)!
@@ -1912,7 +1912,7 @@ fn test_new_connection_id_known_cid_under_new_sequence_is_protocol_violation() {
 fn test_repeated_sequence_with_increased_retire_prior_to_retires_old_ids() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	a := [u8(0xa1), 0xa1, 0xa1, 0xa1]
 	r1 := cid_test_send(mut c, cid_test_new_connection_id(1, 0, a, cid_test_token(0x31)),
@@ -1933,7 +1933,7 @@ fn test_repeated_sequence_with_increased_retire_prior_to_retires_old_ids() {
 fn test_new_connection_id_below_retire_prior_to_is_retired_immediately() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	current := [u8(8), 8, 8, 8, 8, 8]
 	cid_test_send(mut c, cid_test_new_connection_id(2, 2, current, cid_test_token(6)), now)!
@@ -1952,7 +1952,7 @@ fn test_new_connection_id_below_retire_prior_to_is_retired_immediately() {
 fn test_path_challenge_is_answered_and_path_response_ignored() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	data := [u8(1), 2, 3, 4, 5, 6, 7, 8]
 	mut payload := cid_test_varint(0x1a)
@@ -1978,7 +1978,7 @@ fn test_retire_connection_id_from_peer_is_protocol_violation() {
 		mut payload := cid_test_varint(0x19)
 		payload << cid_test_varint(seq)
 		result := cid_test_send(mut c, payload, now)!
-		c.handshake.free()
+		c.free_client_handshake()
 		assert cid_test_close_code(result)? == 0x0a, 'sequence ${seq}'
 	}
 }
@@ -1988,7 +1988,7 @@ fn test_retire_connection_id_from_peer_is_protocol_violation() {
 fn test_new_token_is_ignored_and_empty_token_rejected() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	mut payload := cid_test_varint(0x07)
 	payload << cid_test_varint(4)
@@ -2008,7 +2008,7 @@ fn test_new_token_is_ignored_and_empty_token_rejected() {
 fn test_stateless_reset_token_of_new_dcid_is_recognized() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	token := cid_test_token(9)
 	cid_test_send(mut c, cid_test_new_connection_id(1, 1, [u8(3), 3, 3, 3, 3, 3, 3, 3], token),
@@ -2027,7 +2027,7 @@ fn test_stateless_reset_token_of_new_dcid_is_recognized() {
 fn test_connection_id_rotation_does_not_accumulate_reset_tokens() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	for i in 1 .. 40 {
 		cid := []u8{len: 8, init: u8(i)}
@@ -2056,7 +2056,7 @@ fn test_preferred_address_cid_counts_toward_limit() {
 	peer := cid_test_params_with_preferred_address([u8(0xaa), 0xaa, 0xaa, 0xaa], cid_test_token(0x10))
 	mut c, _, now := drive_to_established(generous_transport_params(), peer)!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	result := cid_test_send(mut c, cid_test_new_connection_id(2, 0, [u8(2), 2, 2, 2], cid_test_token(0x11)),
 		now)!
@@ -2071,7 +2071,7 @@ fn test_retire_prior_to_retires_preferred_address_cid() {
 	own.active_connection_id_limit = 4
 	mut c, _, now := drive_to_established(own, peer)!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	next := [u8(3), 3, 3, 3]
 	result := cid_test_send(mut c, cid_test_new_connection_id(2, 2, next, cid_test_token(0x13)),
@@ -2095,9 +2095,9 @@ fn test_retire_prior_to_retires_preferred_address_cid() {
 fn test_zero_length_preferred_address_cid_is_not_tracked() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
-	c.handshake.peer_transport_parameters.preferred_address = PreferredAddress{
+	c.client_handshake().peer_transport_parameters.preferred_address = PreferredAddress{
 		connection_id:         []u8{}
 		stateless_reset_token: cid_test_token(0x15)
 	}
@@ -2112,7 +2112,7 @@ fn test_zero_length_preferred_address_cid_is_not_tracked() {
 fn test_path_response_datagram_is_padded_and_sent_once() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	data := [u8(8), 7, 6, 5, 4, 3, 2, 1]
 	mut payload := cid_test_varint(0x1a)
@@ -2139,7 +2139,7 @@ fn test_path_response_datagram_is_padded_and_sent_once() {
 fn test_retire_prior_to_retires_before_counting_toward_limit() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	one := [u8(1), 1, 1, 1]
 	cid_test_send(mut c, cid_test_new_connection_id(1, 0, one, cid_test_token(0x20)), now)!
@@ -2160,7 +2160,7 @@ fn test_retire_prior_to_retires_before_counting_toward_limit() {
 fn test_new_connection_id_with_zero_length_dcid_is_protocol_violation() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.dcid = []u8{}
 	mut result := PollResult{}
@@ -2182,7 +2182,7 @@ fn test_new_connection_id_with_zero_length_dcid_is_protocol_violation() {
 fn test_tiny_control_packet_with_short_packet_number_is_sendable() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.pn_spaces.application_data.largest_acked_by_peer = c.pn_spaces.application_data.next_send_pn
 	result := cid_test_send(mut c, cid_test_new_connection_id(1, 1, [u8(7), 7, 7, 7, 7, 7, 7, 7], cid_test_token(0x40)), now) or {
@@ -2198,7 +2198,7 @@ fn test_tiny_control_packet_with_short_packet_number_is_sendable() {
 fn test_new_token_rejected_when_role_is_server() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.role = .server
 	mut result := PollResult{}
@@ -2258,7 +2258,7 @@ fn retire_test_retire_sequence_zero(mut c QuicConn, now u64) !u64 {
 fn test_lost_retire_connection_id_is_resent_until_acknowledged() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	carrier := retire_test_retire_sequence_zero(mut c, now)!
 	// Three ACK-only packets from the client, after the carrier.
@@ -2289,7 +2289,7 @@ fn test_lost_retire_connection_id_is_resent_until_acknowledged() {
 fn test_two_retirements_and_two_path_responses_share_one_packet() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	// Sequence 1 arrives below Retire Prior To 2, so sequences 0 and 1 are
 	// both retired.
@@ -2338,7 +2338,7 @@ fn retire_test_recorded(c &QuicConn, pn u64) ![]u64 {
 fn test_sent_frames_are_tracked_per_space() {
 	mut c, _, _ := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	for space in [QuicPacketNumberSpace.initial, .handshake, .application_data] {
 		mut sent := c.sent_frames(space)
@@ -2364,7 +2364,7 @@ fn test_sent_frames_are_tracked_per_space() {
 fn test_retire_cids_split_over_packets_are_recorded_per_packet() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	seqs := []u64{len: 600, init: u64(100 + index)}
 	c.pending_retire_cids = seqs.clone()
@@ -2400,7 +2400,7 @@ fn test_retire_cids_split_over_packets_are_recorded_per_packet() {
 fn test_retire_connection_id_lost_by_timer_is_resent() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	carrier := retire_test_retire_sequence_zero(mut c, now)!
 	cid_test_send(mut c, ack_test_ping, now)!
@@ -2483,7 +2483,7 @@ fn resend_test_handshake(mut c QuicConn, data []u8, now u64) !QuicPacketProtecti
 fn test_large_handshake_crypto_is_split_into_bounded_packets() {
 	mut c := resend_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	keys := c.initial_keys_client
 	c.handshake_keys_client = keys
@@ -2592,7 +2592,7 @@ fn test_acknowledged_frame_is_not_sent_again_in_every_space() {
 	for space in event_test_spaces {
 		mut c, pn, _, now := event_test_start(space)!
 		defer {
-			c.handshake.free()
+			c.free_client_handshake()
 		}
 		resend_test_ack(mut c, space, pn, pn, now)
 		assert c.sent_frames(space).in_flight.len == 0, '${space}'
@@ -2607,7 +2607,7 @@ fn test_frame_lost_by_ack_is_sent_again_once_in_every_space() {
 	for space in event_test_spaces {
 		mut c, pn, want, now := event_test_start(space)!
 		defer {
-			c.handshake.free()
+			c.free_client_handshake()
 		}
 		event_test_lose(mut c, space, pn, now)!
 		polled := c.poll(none, now)!
@@ -2622,7 +2622,7 @@ fn test_frame_lost_by_timer_is_sent_again_in_every_space() {
 	for space in event_test_spaces {
 		mut c, pn, want, now := event_test_start(space)!
 		defer {
-			c.handshake.free()
+			c.free_client_handshake()
 		}
 		resend_test_pings(mut c, space, 1, now)!
 		resend_test_ack(mut c, space, pn + 1, pn + 1, now + 1000)
@@ -2640,7 +2640,7 @@ fn test_probe_copy_acknowledged_ends_the_frame_in_every_space() {
 	for space in event_test_spaces {
 		mut c, pn, want, now := event_test_start(space)!
 		defer {
-			c.handshake.free()
+			c.free_client_handshake()
 		}
 		assert event_test_probe(mut c, space, now)! == [want], '${space}'
 		assert event_test_probe(mut c, space, now)! == [want], '${space}'
@@ -2660,7 +2660,7 @@ fn test_key_discard_forgets_the_frame() {
 		for lost in [false, true] {
 			mut c, pn, _, now := event_test_start(space)!
 			defer {
-				c.handshake.free()
+				c.free_client_handshake()
 			}
 			if lost {
 				event_test_lose(mut c, space, pn, now)!
@@ -2684,7 +2684,7 @@ fn test_draining_connection_sends_no_frame_again() {
 	for space in event_test_spaces {
 		mut c, pn, _, now := event_test_start(space)!
 		defer {
-			c.handshake.free()
+			c.free_client_handshake()
 		}
 		event_test_lose(mut c, space, pn, now)!
 		c.enter_draining(now)
@@ -2700,7 +2700,7 @@ fn test_retry_sends_the_client_hello_once() {
 	for lost in [false, true] {
 		mut c, pn, want, now := event_test_start(.initial)!
 		defer {
-			c.handshake.free()
+			c.free_client_handshake()
 		}
 		if lost {
 			event_test_lose(mut c, .initial, pn, now)!
@@ -2725,7 +2725,7 @@ fn test_retry_sends_the_client_hello_once() {
 fn test_lost_frame_is_sent_before_new_stream_data() {
 	mut c, pn, want, now := event_test_start(.application_data)!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	event_test_lose(mut c, .application_data, pn, now)!
 	stream_id := c.open_stream(true)!
@@ -2740,7 +2740,7 @@ fn test_lost_frame_is_sent_before_new_stream_data() {
 fn test_pto_probe_resends_lost_client_hello() {
 	mut c := resend_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	for round in 0 .. 3 {
 		t := c.compute_next_timeout() or { panic('no timer in round ${round}') }
@@ -2759,7 +2759,7 @@ fn test_pto_probe_resends_lost_client_hello() {
 fn test_client_hello_lost_by_ack_is_sent_again_once() {
 	mut c := resend_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	resend_test_pings(mut c, .initial, 3, 1000)!
 	resend_test_ack(mut c, .initial, 1, 3, 1000)
@@ -2785,7 +2785,7 @@ fn test_client_hello_lost_by_ack_is_sent_again_once() {
 fn test_handshake_crypto_is_sent_again() {
 	mut c := resend_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	keys := resend_test_handshake(mut c, 'client-finished'.bytes(), 1000)!
 	mut probe := PollResult{}
@@ -2815,7 +2815,7 @@ fn test_handshake_crypto_is_sent_again() {
 fn test_large_lost_crypto_is_one_packet() {
 	mut c := resend_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	data := []u8{len: max_control_frame_payload + 100, init: u8(index)}
 	keys := resend_test_handshake(mut c, data, 1000)!
@@ -2835,7 +2835,7 @@ fn test_large_lost_crypto_is_one_packet() {
 fn test_pto_probe_resends_retirement_but_not_path_response() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	retire_test_retire_sequence_zero(mut c, now)!
 	mut probe := PollResult{}
@@ -2849,7 +2849,7 @@ fn test_pto_probe_resends_retirement_but_not_path_response() {
 fn test_lost_frames_are_packed_into_packets() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	mut frames := []&SentFrame{}
 	mut want := []u64{}
@@ -2928,7 +2928,7 @@ fn test_stream_frames_are_sent_again_on_every_event() {
 		for event in ['acknowledged', 'lost by ACK', 'lost by timer', 'probe'] {
 			mut c, pn, want, id, now := stream_test_start(kind)!
 			defer {
-				c.handshake.free()
+				c.free_client_handshake()
 			}
 			name := '${kind} ${event}'
 			credit := c.conn_send_window.available()
@@ -3016,7 +3016,7 @@ fn test_obsolete_stream_frames_are_not_sent_again() {
 			base := if kind.starts_with('MAX_STREAM') { 'MAX_STREAM_DATA' } else { kind }
 			mut c, pn, old, id, now := stream_test_start(base)!
 			defer {
-				c.handshake.free()
+				c.free_client_handshake()
 			}
 			name := '${kind} ${event}'
 			if event == 'queued' {
@@ -3045,7 +3045,7 @@ fn test_draining_connection_sends_no_stream_frame_again() {
 	for kind in stream_test_kinds {
 		mut c, pn, _, _, now := stream_test_start(kind)!
 		defer {
-			c.handshake.free()
+			c.free_client_handshake()
 		}
 		event_test_lose(mut c, .application_data, pn, now)!
 		c.enter_draining(now)
@@ -3059,7 +3059,7 @@ fn test_stream_frames_survive_a_key_update() {
 	for kind in stream_test_kinds {
 		mut c, pn, want, _, now := stream_test_start(kind)!
 		defer {
-			c.handshake.free()
+			c.free_client_handshake()
 		}
 		event_test_lose(mut c, .application_data, pn, now)!
 		server_keys := c.app_read_keys or { panic('no keys') }
@@ -3076,7 +3076,7 @@ fn test_stream_frames_survive_a_key_update() {
 fn test_probe_leaves_out_every_obsolete_frame_of_a_packet() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	mut ids := []u64{}
 	for text in ['a', 'b', 'c'] {
@@ -3105,7 +3105,7 @@ fn test_probe_leaves_out_every_obsolete_frame_of_a_packet() {
 fn test_both_streams_blocked_frames_are_sent_again() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.peer_max_streams_bidi = c.streams.next_local_bidi
 	c.peer_max_streams_uni = c.streams.next_local_uni
@@ -3130,7 +3130,7 @@ fn test_local_unidirectional_stream_gets_no_stream_limit() {
 		own.initial_max_stream_data_uni = initial
 		mut c, _, now := drive_to_established(own, generous_transport_params())!
 		defer {
-			c.handshake.free()
+			c.free_client_handshake()
 		}
 		id := c.open_stream(false)!
 		c.write_stream(id, 'one way'.bytes(), true)!
@@ -3153,7 +3153,7 @@ fn test_local_unidirectional_stream_survives_loss_and_probe() {
 	own.initial_max_stream_data_uni = 0
 	mut c, _, now := drive_to_established(own, generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	id := c.open_stream(false)!
 	c.write_stream(id, 'one way'.bytes(), true)!
@@ -3172,7 +3172,7 @@ fn test_queued_write_waits_for_both_windows() {
 	for case in ['empty', 'stream window', 'connection window'] {
 		mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 		defer {
-			c.handshake.free()
+			c.free_client_handshake()
 		}
 		id := c.open_stream(true)!
 		mut data := 'twelve bytes'.bytes()
@@ -3194,7 +3194,7 @@ fn test_queued_write_waits_for_both_windows() {
 	// An empty write with FIN is sent: it ends the stream.
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	id := c.open_stream(true)!
 	c.write_stream(id, []u8{}, true)!
@@ -3208,7 +3208,7 @@ fn test_queued_write_waits_for_both_windows() {
 fn test_failed_probe_closes_and_sends_nothing_more() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	id := c.open_stream(true)!
 	c.write_stream(id, 'data'.bytes(), false)!
@@ -3250,7 +3250,7 @@ fn anti_deadlock_test_ack(mut c QuicConn, space QuicPacketNumberSpace) {
 fn test_client_arms_anti_deadlock_pto_with_nothing_in_flight() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	anti_deadlock_test_ack(mut c, .initial)
 	assert c.congestion_control.bytes_in_flight == 0, 'the Initial packet is still in flight'
@@ -3273,7 +3273,7 @@ fn test_client_arms_anti_deadlock_pto_with_nothing_in_flight() {
 fn test_anti_deadlock_probe_is_handshake_packet_and_its_ack_resets_backoff() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	anti_deadlock_test_ack(mut c, .initial)
 	c.handshake_keys_client = c.initial_keys_client
@@ -3308,7 +3308,7 @@ fn test_anti_deadlock_probe_is_handshake_packet_and_its_ack_resets_backoff() {
 fn test_initial_key_discard_restarts_anti_deadlock_timer() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	anti_deadlock_test_ack(mut c, .initial)
 	c.handshake_keys_client = c.initial_keys_client
@@ -3328,7 +3328,7 @@ fn test_initial_key_discard_restarts_anti_deadlock_timer() {
 fn test_retry_discard_restarts_loss_detection_timer() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.loss_detection.timer_set_at == 0
 	mut retry := [u8(0xf0), 0, 0, 0, 1, u8(c.scid.len)]
@@ -3346,7 +3346,7 @@ fn test_retry_discard_restarts_loss_detection_timer() {
 fn test_handshake_key_discard_restarts_loss_detection_timer() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.loss_detection.timer_set_at == 0
 	mut result := PollResult{}
@@ -3360,7 +3360,7 @@ fn test_handshake_key_discard_restarts_loss_detection_timer() {
 fn test_initial_ack_keeps_pto_backoff_before_address_validation() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.loss_detection.pto_count = 2
 	anti_deadlock_test_ack(mut c, .initial)
@@ -3372,7 +3372,7 @@ fn test_initial_ack_keeps_pto_backoff_before_address_validation() {
 fn test_unvalidated_probe_space_follows_role_and_keys() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.unvalidated_probe_space()? == .initial
 	// A server never waits for its own address to be validated.
@@ -3387,7 +3387,7 @@ fn test_unvalidated_probe_space_follows_role_and_keys() {
 fn test_confirmed_handshake_ends_anti_deadlock_timer() {
 	mut c, _, _ := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.handshake_completion.is_confirmed()
 	c.handshake_ack_received = false
@@ -3400,7 +3400,7 @@ fn test_confirmed_handshake_ends_anti_deadlock_timer() {
 fn test_handshake_ack_of_unsent_packet_keeps_anti_deadlock_timer() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.handshake_keys_client = c.initial_keys_client
 	anti_deadlock_test_ack(mut c, .handshake)
@@ -3418,7 +3418,7 @@ fn test_handshake_ack_of_unsent_packet_keeps_anti_deadlock_timer() {
 fn test_one_rtt_only_in_flight_before_confirmation_does_not_spin_pto() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.handshake_ack_received = true
 	c.loss_detection.discard_space(.initial, u64(0))
@@ -3439,7 +3439,7 @@ fn test_draining_connection_returns_only_closing_deadline() {
 	// Nothing in flight and no Handshake ACK yet: the anti-deadlock case.
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	anti_deadlock_test_ack(mut c, .initial)
 	c.enter_draining(u64(2000))
@@ -3455,7 +3455,7 @@ fn test_draining_connection_returns_only_closing_deadline() {
 	// The ClientHello still in flight: the ordinary PTO case.
 	mut d := anti_deadlock_test_dial()!
 	defer {
-		d.handshake.free()
+		d.free_client_handshake()
 	}
 	d.enter_draining(u64(2000))
 	d_closing := d.closing_deadline or {
@@ -3477,7 +3477,7 @@ fn test_draining_connection_returns_only_closing_deadline() {
 fn test_established_connection_returns_pto_deadline() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.loss_detection.discard_space(.initial, u64(0))
 	c.handshake_completion.mark_own_finished_sent()
@@ -3502,7 +3502,7 @@ fn test_established_connection_returns_pto_deadline() {
 fn test_closed_connection_timeouts_report_nothing() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.own_max_idle_timeout_ms = 1000
 	c.state = .closed
@@ -3516,7 +3516,7 @@ fn test_closed_connection_timeouts_report_nothing() {
 fn test_idle_timeout_waits_for_its_deadline() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.own_max_idle_timeout_ms = 1000
 	// 1000 ms after the connection started at 0, in nanoseconds.
@@ -3532,7 +3532,7 @@ fn test_idle_timeout_waits_for_its_deadline() {
 fn test_closing_connection_closes_at_its_deadline_and_not_before() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	mut r := PollResult{}
 	c.close_with_error(quic_error_protocol_violation, 'test', false, u64(1000), mut r)
@@ -3554,7 +3554,7 @@ fn test_closing_connection_closes_at_its_deadline_and_not_before() {
 fn test_closing_deadline_is_read_only_while_closing_or_draining() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.closing_deadline = u64(500)
 	c.process_timeouts(u64(1000))!
@@ -3567,7 +3567,7 @@ fn test_closing_deadline_is_read_only_while_closing_or_draining() {
 fn test_failed_probe_closes_and_drains_nothing_more() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	deadline := c.compute_next_timeout() or {
 		assert false, 'no PTO for the ClientHello'
@@ -3587,7 +3587,7 @@ fn test_failed_probe_closes_and_drains_nothing_more() {
 fn test_process_timeouts_returns_the_next_deadline() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	result := c.process_timeouts(u64(1))!
 	assert result.next_timeout != none, 'no next deadline with the ClientHello in flight'
@@ -3605,11 +3605,14 @@ fn mutation_test_retry(c &QuicConn, scid []u8, token []u8) ![]u8 {
 
 // RFC 9000 §17.2.5.2 and §7.2: a Retry switches the client to the server's
 // new connection ID and token, and RFC 9001 §5.2 rederives the Initial keys
-// from it. A second Retry is ignored.
+// from it. A second Retry is ignored. peer_scid is deliberately NOT set from
+// the Retry: §7.2's peer-SCID latching applies to the first valid INITIAL
+// packet, and the Retry's SCID is a transient address, not the server's
+// persistent connection ID (see process_retry's own comment).
 fn test_retry_switches_to_the_new_connection_id_and_token() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.initial_received.insert(3)
 	new_scid := [u8(0x51), 0x52, 0x53, 0x54]
@@ -3617,7 +3620,7 @@ fn test_retry_switches_to_the_new_connection_id_and_token() {
 	c.process_retry(mutation_test_retry(c, new_scid, token)!, u64(10))!
 	assert c.retry_accepted
 	assert c.dcid == new_scid
-	assert c.peer_scid == new_scid
+	assert c.peer_scid.len == 0, 'peer_scid must stay unset until a real Initial arrives'
 	assert c.retry_scid or { []u8{} } == new_scid
 	assert c.token == token
 	secrets := derive_initial_secrets(new_scid)!
@@ -3634,7 +3637,7 @@ fn test_retry_switches_to_the_new_connection_id_and_token() {
 fn test_retry_with_a_bad_integrity_tag_is_ignored() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	old_dcid := c.dcid.clone()
 	mut retry := mutation_test_retry(c, [u8(0x51), 0x52, 0x53, 0x54], [u8(0x70)])!
@@ -3649,7 +3652,7 @@ fn test_retry_with_a_bad_integrity_tag_is_ignored() {
 fn test_handshake_done_before_own_finished_does_not_confirm() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	mut r := PollResult{}
 	c.dispatch_one_rtt_frame(QuicFrame(HandshakeDoneFrame{}), u64(10), mut r)!
@@ -3663,7 +3666,7 @@ fn test_handshake_done_before_own_finished_does_not_confirm() {
 fn test_repeated_handshake_done_leaves_loss_detection_alone() {
 	mut c, _, now := drive_to_established(generous_transport_params(), generous_transport_params())!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	assert c.handshake_keys_discarded
 	c.loss_detection.pto_count = 3
@@ -3679,7 +3682,7 @@ fn test_repeated_handshake_done_leaves_loss_detection_alone() {
 fn test_max_streams_only_raises_its_own_direction() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	bidi := c.peer_max_streams_bidi
 	uni := c.peer_max_streams_uni
@@ -3711,7 +3714,7 @@ fn test_max_streams_only_raises_its_own_direction() {
 fn test_path_challenges_beyond_the_cap_are_dropped() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	mut r := PollResult{}
 	for i in 0 .. max_pending_path_responses + 1 {
@@ -3728,7 +3731,7 @@ fn test_path_challenges_beyond_the_cap_are_dropped() {
 fn test_acknowledged_acks_forget_through_their_largest() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	for pn in u64(0) .. 7 {
 		c.initial_received.insert(pn)
@@ -3756,7 +3759,7 @@ fn test_acknowledged_acks_forget_through_their_largest() {
 fn test_acknowledged_packets_without_an_ack_forget_nothing() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.initial_received.insert(0)
 	c.handle_ack_frame(.initial, AckFrame{
@@ -3778,7 +3781,7 @@ fn test_acknowledged_packets_without_an_ack_forget_nothing() {
 fn test_discarding_initial_keys_drops_the_space_state() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.initial_received.insert(0)
 	c.initial_ack_eliciting_pending = true
@@ -3797,7 +3800,7 @@ fn test_discarding_initial_keys_drops_the_space_state() {
 fn test_discarding_handshake_keys_drops_the_space_state() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.handshake_keys_client = c.initial_keys_client
 	c.pn_spaces.handshake.next_send_pn = 4
@@ -3818,7 +3821,7 @@ fn test_discarding_handshake_keys_drops_the_space_state() {
 fn test_unvalidated_probe_space_skips_discarded_handshake_keys() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	c.handshake_keys_client = c.initial_keys_client
 	assert c.unvalidated_probe_space()? == .handshake
@@ -3830,7 +3833,7 @@ fn test_unvalidated_probe_space_skips_discarded_handshake_keys() {
 fn test_next_timeout_is_the_earliest_deadline() {
 	mut c := anti_deadlock_test_dial()!
 	defer {
-		c.handshake.free()
+		c.free_client_handshake()
 	}
 	// The ClientHello's PTO with the initial RTT of 333 ms: 333 + 4 * 166.5
 	// ms, before the 60 s idle deadline.

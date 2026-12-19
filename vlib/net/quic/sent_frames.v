@@ -83,6 +83,12 @@ fn (mut s SentFrames) on_lost(lost []SentPacketInfo) {
 	}
 }
 
+// requeue_lost puts frames that could not actually be sent back on the lost
+// queue, preserving their order for the next take_lost.
+fn (mut s SentFrames) requeue_lost(frames []&SentFrame) {
+	s.lost << frames
+}
+
 // take_lost empties the queue of frames to send again and returns it without
 // the frames equal to an earlier one. It sorts to find those: the peer chooses
 // the frames, so comparing each with the rest, or hashing them, would let it
