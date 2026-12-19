@@ -103,11 +103,11 @@ fn test_veb_html_keeps_filter_html_and_translation_shorthand() {
 	assert 'ctx.html' in res.callees
 }
 
-fn test_tmpl_does_not_expand_veb_translation_shorthand() {
-	res := parse_tmpl_fixture('no_tr', 'page.html', '%title\n',
+fn test_tmpl_keeps_veb_translation_shorthand() {
+	res := parse_tmpl_fixture('tr', 'page.html', '%title\n',
 		"module main\n\nfn render() string {\n\treturn \$tmpl('page.html')\n}\n")
 	assert res.messages.len == 0, res.messages.str()
-	assert 'veb.tr' !in res.callees
+	assert 'veb.tr' in res.callees
 }
 
 // A template in a short-circuited operand is lowered as an inline closure; the

@@ -2779,9 +2779,9 @@ fn main() {
 	])
 }
 
-fn test_ownership_veb_context_arg_moves() {
+fn test_ownership_veb_implicit_context_arg_moves() {
 	v_bin := ownership_compiler
-	fail := run_ownership_check_with_module(v_bin, 'veb_ctx_arg_move', '
+	fail := run_ownership_check_with_module(v_bin, 'veb_implicit_ctx_arg_move', '
 import veb
 
 pub struct Context {
@@ -2790,15 +2790,14 @@ pub struct Context {
 
 pub struct App {}
 
-pub fn (app &App) index(mut ctx Context) veb.Result {
+pub fn (app &App) index() veb.Result {
 	s := "hello".to_owned()
-	app.show(mut ctx, s)
+	app.show(s)
 	println(s)
 	return veb.Result{}
 }
 
-pub fn (app &App) show(mut ctx Context, s string) veb.Result {
-	_ = ctx
+pub fn (app &App) show(s string) veb.Result {
 	_ = s
 	return veb.Result{}
 }

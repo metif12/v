@@ -13,9 +13,7 @@ struct FallibleContext {
 }
 
 // A handler may return `veb.Result` or `!veb.Result`; anything else with route
-// attributes is still a route-definition error. Verb and host attributes are
-// rejected at compile time, so this uses a path-only attribute to exercise the
-// runtime fallback that still catches it.
+// attributes is still a route-definition error.
 fn test_invalid_return_type_is_detected() {
 	mut app := &WrongApp{}
 
@@ -35,7 +33,7 @@ fn test_result_return_type_is_accepted() {
 	assert 'get_task' in routes
 }
 
-@['/test']
+@['/test'; get]
 pub fn (app &WrongApp) get_task(mut ctx WrongContext) string {
 	return 'Hello'
 }
