@@ -14745,7 +14745,8 @@ fn (mut tc TypeChecker) check_call_arg_types(id flat.NodeId, node flat.Node, inf
 			}
 			continue
 		}
-		param_idx := i - 1 - info.arg_offset + (if info.has_receiver { 1 } else { 0 }) + expanded_arg_offset
+		argument_number := i - info.arg_offset + expanded_arg_offset
+		param_idx := argument_number - 1 + (if info.has_receiver { 1 } else { 0 })
 		check_arg_id := tc.spread_arg_value(arg_id) or { arg_id }
 		has_dsl_scope := tc.call_arg_needs_array_dsl_scope(info.name, param_idx)
 		if has_dsl_scope {
