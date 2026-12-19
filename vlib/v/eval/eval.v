@@ -6386,7 +6386,7 @@ fn (mut e Eval) call_value_method(receiver Value, receiver_type_name_id u32, met
 				receiver:         SumValue{
 					type_name:    receiver.type_name
 					variant_name: receiver.variant_name
-					payload:      &Value(result.receiver)
+					payload:      unsafe { &Value(result.receiver) }
 				}
 				mutated_args:     result.mutated_args
 			}
@@ -7544,7 +7544,7 @@ fn (e &Eval) is_option_like_value(value Value) bool {
 }
 
 fn (e &Eval) wrap_sum_value(type_name_id u32, value Value) Value {
-	return SumValue{ type_name: type_name_id, variant_name: e.runtime_type_id(value), payload: &Value(value) }
+	return SumValue{ type_name: type_name_id, variant_name: e.runtime_type_id(value), payload: unsafe { &Value(value) } }
 }
 
 fn (e &Eval) unwrap_sum_cast_value(value Value, type_name_id u32) Value {
