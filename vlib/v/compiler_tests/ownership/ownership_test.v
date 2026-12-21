@@ -518,6 +518,67 @@ fn main() {
 	assert result.exit_code == 0, result.output
 }
 
+fn test_ownership_closure_capture_map_read_keeps_entry() {
+	v_bin := ownership_compiler
+	name := 'closure_capture_map_read'
+	code := "
+fn from_map() {
+	values := map[string]string{'a': 'one'}
+	handler := fn [values] () string {
+		return values['a'] or { '' }
+	}
+	assert handler() == 'one'
+	assert handler() == 'one'
+}
+
+fn from_map_of_arrays() {
+	values := map[string][]string{'a': ['one']}
+	handler := fn [values] () []string {
+		return values['a'] or { [] }
+	}
+	assert handler() == ['one']
+	assert handler() == ['one']
+}
+
+struct Holder {
+	values map[string]string
+}
+
+fn from_struct_field() {
+	holder := Holder{values: {'a': 'one'}}
+	handler := fn [holder] () string {
+		return holder.values['a'] or { '' }
+	}
+	assert handler() == 'one'
+	assert handler() == 'one'
+}
+
+fn from_nested_closure() {
+	values := map[string]string{'a': 'one'}
+	handler := fn [values] () string {
+		inner := fn [values] () string {
+			return values['a'] or { '' }
+		}
+		return inner() + inner()
+	}
+	assert handler() == 'oneone'
+	assert handler() == 'oneone'
+}
+
+fn main() {
+	from_map()
+	from_map_of_arrays()
+	from_struct_field()
+	from_nested_closure()
+}
+"
+	build := run_ownership_check(v_bin, name, code)
+	assert build.exit_code == 0, build.output
+	binary := os.join_path(ownership_work_dir, name, 'out') + $if windows { '.exe' } $else { '' }
+	run := os.exec([binary])
+	assert run.exit_code == 0, run.output
+}
+
 fn test_ownership_rejects_local_shadowing() {
 	v_bin := ownership_compiler
 	for i, body in [
@@ -5085,6 +5146,44 @@ fn main() {
 	}
 }
 
+fn test_unrelated_zero_argument_result_keeps_local_storage() {
+	v_bin := ownership_compiler
+	name := 'unrelated_zero_argument_result_storage'
+	compiled := run_ownership_check(v_bin, name, '
+fn C.memset(voidptr, int, u64) voidptr
+
+struct Owner {
+mut:
+	value i32
+}
+
+fn (mut o Owner) destroy() {
+	C.memset(&o.value, 0, u64(sizeof(i32)))
+}
+
+fn read() !u8 {
+	return 7
+}
+
+fn main() {
+	mut o := Owner{value: 1}
+	o.destroy()
+	assert o.value == 0
+	assert read()! == 7
+}
+')
+	assert compiled.exit_code == 0, compiled.output
+	binary := os.join_path(ownership_work_dir, name, 'out')
+	generated := os.read_file(binary + '.c') or { panic(err) }
+	// The zero-argument narrow Result carries no provenance from `o`, so the
+	// escaping scan must not move `o` to the heap for `destroy`.
+	assert generated.contains('main__Owner o = '), 'local was moved to the heap'
+	assert generated.contains('Owner__destroy(&o)'), 'local storage was not borrowed'
+	assert !generated.contains('main__Owner* o = '), 'local was moved to the heap'
+	run := os.exec([binary])
+	assert run.exit_code == 0, run.output
+}
+
 fn test_ownership_spread_append_existing_interface_values() {
 	v_bin := ownership_compiler
 	// A spread append copies interface values, but their boxed payloads stay
@@ -7242,6 +7341,59 @@ fn main() {
 	run := os.exec([os.join_path(ownership_work_dir, name, 'out')])
 	assert run.exit_code == 0, run.output
 	assert run.output.trim_space().split_into_lines() == ['3', '9'], run.output
+}
+
+fn test_autofree_frees_a_clone_projection_temporary() {
+	v_bin := ownership_compiler
+	name := 'autofree_clone_projection_temporary'
+	result := run_autofree_check(v_bin, name, '
+fn dup(key []u8) []u8 {
+	return key.clone()
+}
+
+fn dup_len(k []u8) int {
+	return dup(k).len
+}
+
+fn main() {
+	k := []u8{len: 3}
+	println(dup_len(k))
+}
+')
+	assert result.exit_code == 0, result.output
+	generated := os.read_file(os.join_path(ownership_work_dir, name, 'out.c')) or {
+		panic(err)
+	}
+	// dup returns a clone, not the parameter, so the array read by .len is freed.
+	body := generated_fn_body(generated, 'main__dup_len(Array k) {')
+	assert body.contains('array__free'), body
+	run := os.exec([os.join_path(ownership_work_dir, name, 'out')])
+	assert run.exit_code == 0, run.output
+	assert run.output.trim_space() == '3', run.output
+}
+
+fn test_autofree_frees_a_builtin_string_projection_temporary() {
+	v_bin := ownership_compiler
+	name := 'autofree_string_projection_temporary'
+	result := run_autofree_check(v_bin, name, '
+fn lower_len(s string) int {
+	return s.to_lower().len
+}
+
+fn main() {
+	println(lower_len("AB".repeat(2)))
+}
+')
+	assert result.exit_code == 0, result.output
+	generated := os.read_file(os.join_path(ownership_work_dir, name, 'out.c')) or {
+		panic(err)
+	}
+	// to_lower always allocates, so the string read by .len is freed.
+	body := generated_fn_body(generated, 'main__lower_len(string s) {')
+	assert body.contains('string__free'), body
+	run := os.exec([os.join_path(ownership_work_dir, name, 'out')])
+	assert run.exit_code == 0, run.output
+	assert run.output.trim_space() == '4', run.output
 }
 
 // Read-only standard library helpers inspect their arguments instead of taking
