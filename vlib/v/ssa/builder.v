@@ -13289,6 +13289,12 @@ fn (mut b Builder) sizeof_expr_operand(id flat.NodeId) int {
 			return b.m.type_size(b.float_literal_type(id, node))
 		}
 		else {
+			// The checker records a type for only some expression nodes, so
+			// resolve the remaining ones (an arithmetic operand, for example)
+			// instead of reporting a size of 0.
+			if b.tc != unsafe { nil } {
+				return b.sizeof_type_name(b.tc.resolve_type(id).source_type_id())
+			}
 			return 0
 		}
 	}
@@ -21009,7 +21015,7 @@ fn (mut b Builder) resolve_type(name_id u32) TypeID {
 		return b.map_type
 	}
 	if b.is_enum_type_name(name_id) {
-		return b.i32_type
+		return b.enum_type_id(name_id)
 	}
 	if canonical_source_id := b.canonical_sum_type_name(name_id) {
 		if typ := b.registered_struct_type(canonical_source_id) {
@@ -21221,6 +21227,18 @@ fn (b &Builder) is_enum_type_name(name_id u32) bool {
 	return flat.source_type_syntax(name_id).first_dot_suffix() in b.enum_types
 }
 
+// enum_type_id lowers an enum to its declared backing integer type, keeping the
+// default signed 32-bit storage when no `as` type is given. Enum values above
+// 0x7fff_ffff must stay unsigned so widening to int zero-extends them.
+fn (mut b Builder) enum_type_id(name_id u32) TypeID {
+	if b.tc != unsafe { nil } {
+		if storage := b.tc.enum_explicit_storage_type(types.Enum{ name_id: name_id }) {
+			return b.resolve_type(storage.source_type_id())
+		}
+	}
+	return b.i32_type
+}
+
 fn (b &Builder) enum_autostr_fn_name(type_name_id u32) ?string {
 	if type_name_id == 0 { return none }
 	clean := ssa_pointer_base_source_type(type_name_id)
@@ -21251,7 +21269,7 @@ fn (mut b Builder) resolve_type_in_module(name_id u32, module_name string) TypeI
 	}
 	if !shape.has(.dotted) && module_name.len > 0 && module_name !in ['main', 'builtin'] {
 		qualified_id := flat.source_type_composition_two(.qualified, flat.source_type_id(module_name), name_id)
-		if qualified_id in b.enum_types { return b.i32_type }
+		if qualified_id in b.enum_types { return b.enum_type_id(qualified_id) }
 		if typ := b.struct_types[qualified_id] { return typ }
 		if alias_source_id := b.type_alias_target(qualified_id) {
 			if alias_source_id != qualified_id {

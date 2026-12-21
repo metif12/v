@@ -1466,18 +1466,12 @@ fn (mut g Gen) gen_instr(val_id int) {
 					.mul {
 						asm_imul_rax_rcx(mut g)
 					}
-					.sdiv {
-						asm_cqo(mut g)
-						asm_idiv_rcx(mut g)
+					.sdiv, .srem {
+						g.gen_signed_division(op)
 					}
 					.udiv {
 						asm_xor_rdx_rdx(mut g)
 						asm_div_rcx(mut g)
-					}
-					.srem {
-						asm_cqo(mut g)
-						asm_idiv_rcx(mut g)
-						asm_mov_rax_rdx(mut g)
 					}
 					.urem {
 						asm_xor_rdx_rdx(mut g)
@@ -2437,6 +2431,33 @@ fn (mut g Gen) gen_integer_shift(op ssa.OpCode, lhs_id int, rhs_id int, result_i
 	g.write_u32(jae_disp, u32(oversized - (jae_disp + 4)))
 	g.write_u32(jmp_disp, u32(done - (jmp_disp + 4)))
 	g.store_reg_to_val(0, result_id)
+}
+
+// gen_signed_division emits a signed / or %. x86 idiv raises #DE when the
+// dividend is the lowest i64 and the divisor is -1, while the C backend wraps;
+// that divisor is handled without the hardware instruction.
+fn (mut g Gen) gen_signed_division(op ssa.OpCode) {
+	asm_cmp_rcx_imm8(mut g, -1)
+	asm_jne_rel32(mut g)
+	normal_disp := g.elf.text_data.len
+	g.emit_u32(0)
+	if op == .sdiv {
+		asm_neg_rax(mut g)
+	} else {
+		asm_xor_eax_eax(mut g)
+	}
+	asm_jmp_rel32(mut g)
+	done_disp := g.elf.text_data.len
+	g.emit_u32(0)
+	normal := g.elf.text_data.len
+	asm_cqo(mut g)
+	asm_idiv_rcx(mut g)
+	if op == .srem {
+		asm_mov_rax_rdx(mut g)
+	}
+	done := g.elf.text_data.len
+	g.write_u32(normal_disp, u32(normal - (normal_disp + 4)))
+	g.write_u32(done_disp, u32(done - (done_disp + 4)))
 }
 
 // Branch to a shared cold panic path before executing hardware division.

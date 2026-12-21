@@ -176,6 +176,21 @@ fn asm_mov_rax_rdx(mut g Gen) {
 	g.emit(0xD0)
 }
 
+// cmp rcx, imm8 (signed compare of the divisor before idiv)
+fn asm_cmp_rcx_imm8(mut g Gen, imm i8) {
+	g.emit(0x48)
+	g.emit(0x83)
+	g.emit(0xF9)
+	g.emit(u8(imm))
+}
+
+// neg rax (two's complement, wrapping at the lowest signed value)
+fn asm_neg_rax(mut g Gen) {
+	g.emit(0x48)
+	g.emit(0xF7)
+	g.emit(0xD8)
+}
+
 // === Logical ===
 
 // and rax, rcx

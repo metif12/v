@@ -19161,13 +19161,19 @@ fn (tc &TypeChecker) attribute_field_kind(type_id u32) AttributeFieldKind {
 
 // enum_storage_type returns the type that stores the enum in C: the type after `as`, or int.
 pub fn (tc &TypeChecker) enum_storage_type(typ Enum) Type {
+	return tc.enum_explicit_storage_type(typ) or { Type(int_) }
+}
+
+// enum_explicit_storage_type returns the type after an enum's `as`, or none when the enum
+// keeps its default storage.
+pub fn (tc &TypeChecker) enum_explicit_storage_type(typ Enum) ?Type {
 	if index := tc.first_type_declaration_ids[typ.source_type_id()] {
 		decl := tc.a.nodes[index]
 		if decl.kind == .enum_decl && decl.enum_backing_type_id() != 0 {
 			return *unalias_type(tc.parse_type(decl.enum_backing_type_id()))
 		}
 	}
-	return Type(int_)
+	return none
 }
 
 // attribute_enum_decl finds the enum declaration for `type_id`, trying the
