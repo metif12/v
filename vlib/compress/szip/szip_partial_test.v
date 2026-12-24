@@ -19,6 +19,28 @@ fn (s &SliceSource) read_from(pos u64, mut buf []u8) !int {
 	return n
 }
 
+// ServedBytes counts the bytes read from a CountingSource. It is held by
+// reference because `read_from` has an immutable receiver.
+@[heap]
+struct ServedBytes {
+mut:
+	total int
+}
+
+// CountingSource is a SliceSource that records how many bytes it served.
+struct CountingSource {
+	source SliceSource
+mut:
+	served &ServedBytes
+}
+
+fn (s &CountingSource) read_from(pos u64, mut buf []u8) !int {
+	n := s.source.read_from(pos, mut buf)!
+	mut served := s.served
+	served.total += n
+	return n
+}
+
 fn pseudo_random_bytes(n int) []u8 {
 	mut out := []u8{len: n}
 	mut x := u32(123456789)
@@ -52,9 +74,7 @@ fn big_bytes() []u8 {
 }
 
 // corrupted_big_first_archive returns an archive whose first entry is 2 MiB
-// with one corrupted data byte, followed by a small valid entry. Opening it
-// and reading the small entry must never touch the first entry's data, which
-// is observable because touching it fails the checksum.
+// with one corrupted data byte, followed by a small valid entry.
 fn corrupted_big_first_archive() ![]u8 {
 	big := big_bytes()
 	mut z := szip.create_bytes(.no_compression)!
@@ -78,21 +98,26 @@ fn corrupted_big_first_archive() ![]u8 {
 fn test_random_reader_only_reads_what_is_needed() {
 	data := corrupted_big_first_archive()!
 	assert data.len > big_entry_size
-	mut archive := szip.open_random_reader(&SliceSource{
-		data: data
+	mut served := &ServedBytes{}
+	mut archive := szip.open_random_reader(&CountingSource{
+		source: SliceSource{
+			data: data
+		}
+		served: served
 	}, u64(data.len))!
-	// Opening only reads the tail and the central directory, so the corrupt
-	// entry does not fail it.
+	defer { archive.close() }
 	assert archive.total()! == 2
+	assert served.total > 0
+	archive.open_entry_by_index(1)!
+	assert archive.read_entry_bytes()!.bytestr() == 'hello from the small entry'
+	// Opening searches the tail for the end record, at most 64 KiB and a bit.
+	assert served.total < big_entry_size / 8, 'served ${served.total} of ${data.len} bytes'
+	// The big entry is only read, and its corruption only detected, on request.
 	archive.open_entry_by_index(0)!
 	mut corrupt_rejected := false
 	archive.read_entry_bytes() or { corrupt_rejected = true }
 	assert corrupt_rejected, 'the corrupt entry was not detected when it was read'
-	// Reading the small entry works: the big entry's data was never touched
-	// by opening or by this read.
-	archive.open_entry_by_index(1)!
-	assert archive.read_entry_bytes()!.bytestr() == 'hello from the small entry'
-	archive.close()
+	assert served.total > big_entry_size
 }
 
 fn test_random_reader_with_limits_bounds_entries() {
@@ -131,13 +156,6 @@ fn test_random_reader_accepts_an_open_file() {
 	file.close()
 }
 
-fn test_random_reader_source_is_a_random_reader_interface() {
-	source := &SliceSource{
-		data: []u8{}
-	}
-	_ := io.RandomReader(source)
-}
-
 fn test_random_reader_rejects_truncated_source() {
 	data := corrupted_big_first_archive()!
 	truncated := data[..data.len / 2].clone()
@@ -146,4 +164,11 @@ fn test_random_reader_rejects_truncated_source() {
 		data: truncated
 	}, u64(truncated.len)) or { rejected = true }
 	assert rejected, 'truncated archive was accepted from a random-access source'
+}
+
+fn test_random_reader_source_is_a_random_reader_interface() {
+	source := &SliceSource{
+		data: []u8{}
+	}
+	_ := io.RandomReader(source)
 }
