@@ -11748,8 +11748,8 @@ access. The native backends (`-b amd64`, `-b arm64`) also use the checked
 allocator, and validate pointer accesses (`p[i]`, `*p`, `p.field`) against it,
 so an out-of-bounds or use-after-free pointer access panics instead of touching
 adjacent or stale memory. Native Boehm support is currently macOS arm64 only;
-only builds with an actual garbage collector, `-prealloc` or `-freestanding`
-drop the checked allocator and keep the index bounds checks only.
+on all backends, builds with an actual garbage collector, `-prealloc` or
+`-freestanding` drop the checked allocator and keep the index bounds checks only.
 
 Explicit `C.malloc` and `C.free` calls keep using the C heap and are not
 tracked. Free such memory with `C.free`: passing it to V's `free` panics, unless
@@ -11769,8 +11769,9 @@ a null or very low address, a V allocation, a V global, or an address inside the
 body of a V function. Every other target is accepted, including closures, C
 functions and functions found at run time with `dl.sym`.
 
-The checks are best effort: C libraries stay unchecked and a pointer read back
-from memory has lost its origin.
+The checks are best effort: C libraries stay unchecked, inline asm in the
+program's own code is not checked, and a pointer read back from memory has lost
+its origin.
 
 > [!NOTE]
 > This is work in progress.
