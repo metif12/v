@@ -38,6 +38,9 @@ fn main() {
   without waiting for quiescence.
 - `b.spawn(f)` starts a tracked V goroutine. `b.block()` and `b.unblock()`
   explicitly mark a tracked goroutine as durably blocked / running again.
+  Since raw channel operations are not intercepted, synchronize the wakeup
+  with `unblock` (for example with a handshake channel) before calling
+  `wait`, or `wait` can observe quiescence in the gap before `unblock`.
 - Module-level `now()`, `elapsed()`, `sleep(d)`, `wait()`, `new_timer(d)`,
   and `after(d)` operate on the innermost active bubble.
 

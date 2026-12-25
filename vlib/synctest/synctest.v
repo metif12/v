@@ -9,6 +9,7 @@
 module synctest
 
 import sync
+import sync.stdatomic
 import time
 
 // epoch_ns is the fixed UTC start time of every new bubble:
@@ -21,7 +22,6 @@ pub const epoch_ns = i64(946684800000000000)
 // multiple OS threads.
 __global current_bubble &Bubble = unsafe { nil }
 
-__global bubble_ids_mu = sync.SpinLock{}
 __global bubble_id_gen u64
 
 // Bubble owns a virtual clock, a set of virtual timers, and a count of
@@ -30,13 +30,14 @@ pub struct Bubble {
 pub:
 	id u64
 mut:
-	state &bubbleState
+	state &BubbleState
 }
 
-// bubbleState holds all mutable bubble state behind a pointer, so every
+// BubbleState holds all mutable bubble state behind a pointer, so every
 // Bubble method can take an immutable `&Bubble` receiver and share the
 // same state with spawned goroutines.
-struct bubbleState {
+struct BubbleState {
+mut:
 	mu          &sync.Mutex
 	now_ns      i64
 	active      int
@@ -51,30 +52,26 @@ pub struct Timer {
 pub:
 	c chan time.Time
 mut:
-	state    &bubbleState = unsafe { nil }
+	state    &BubbleState = unsafe { nil }
 	deadline i64
 	fired    bool
 	stopped  bool
 }
 
 fn next_bubble_id() u64 {
-	bubble_ids_mu.lock()
-	id := bubble_id_gen
-	bubble_id_gen++
-	bubble_ids_mu.unlock()
-	return id
+	return stdatomic.fetch_add_u64(&bubble_id_gen, 1)
 }
 
 // lock_state locks the bubble state and returns it for the caller to mutate.
 // Pair it with unlock_state.
-fn (b &Bubble) lock_state() &bubbleState {
+fn (b &Bubble) lock_state() &BubbleState {
 	mut s := b.state
 	mut mu := s.mu
 	mu.lock()
 	return s
 }
 
-fn unlock_state(s &bubbleState) {
+fn unlock_state(s &BubbleState) {
 	mut mu := s.mu
 	mu.unlock()
 }
@@ -82,7 +79,7 @@ fn unlock_state(s &bubbleState) {
 // deadline_for returns the virtual deadline for a duration from the current
 // virtual time, saturating at time.infinite instead of overflowing.
 // The caller must hold the bubble lock.
-fn deadline_for(s &bubbleState, d time.Duration) i64 {
+fn deadline_for(s &BubbleState, d time.Duration) i64 {
 	if d <= 0 {
 		return s.now_ns
 	}
@@ -97,7 +94,7 @@ pub fn new_bubble() &Bubble {
 	mut mu := sync.new_mutex()
 	return &Bubble{
 		id:    next_bubble_id()
-		state: &bubbleState{
+		state: &BubbleState{
 			mu:      mu
 			now_ns:  epoch_ns
 			idle_ch: chan bool{}
@@ -117,7 +114,8 @@ pub fn (b &Bubble) run(f fn (mut Bubble)) {
 	defer {
 		current_bubble = previous
 	}
-	mut target := b
+	// The callback receives a mutable handle to the same shared heap bubble.
+	mut target := unsafe { b }
 	f(mut target)
 }
 
@@ -177,12 +175,11 @@ pub fn (b &Bubble) advance() bool {
 	mut earliest := i64(0)
 	mut has := false
 	for t in s.timers {
-		mut timer := t
-		if timer.fired || timer.stopped {
+		if t.fired || t.stopped {
 			continue
 		}
-		if !has || timer.deadline < earliest {
-			earliest = timer.deadline
+		if !has || t.deadline < earliest {
+			earliest = t.deadline
 			has = true
 		}
 	}
@@ -231,7 +228,8 @@ pub fn (b &Bubble) spawn(f fn (mut Bubble)) {
 	b.begin_work()
 	target := b
 	spawn fn (bubble &Bubble, body fn (mut Bubble)) {
-		mut worker := bubble
+		// The worker shares the same heap bubble; defer keeps work accounted for.
+		mut worker := unsafe { bubble }
 		defer {
 			worker.end_work()
 		}
@@ -343,12 +341,11 @@ fn (b &Bubble) advance_to(target i64) {
 		mut earliest := i64(0)
 		mut has := false
 		for t in s.timers {
-			mut timer := t
-			if timer.fired || timer.stopped {
+			if t.fired || t.stopped {
 				continue
 			}
-			if timer.deadline <= target && (!has || timer.deadline < earliest) {
-				earliest = timer.deadline
+			if t.deadline <= target && (!has || t.deadline < earliest) {
+				earliest = t.deadline
 				has = true
 			}
 		}
@@ -357,7 +354,8 @@ fn (b &Bubble) advance_to(target i64) {
 		}
 		mut due := []&Timer{}
 		for t in s.timers {
-			mut timer := t
+			// Timers are shared heap objects mutated under the bubble lock.
+			mut timer := unsafe { t }
 			if !timer.fired && !timer.stopped && timer.deadline <= s.now_ns {
 				timer.fired = true
 				due << timer

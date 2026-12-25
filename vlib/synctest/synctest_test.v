@@ -43,7 +43,7 @@ fn test_wait_fires_next_timer_only() {
 fn test_wait_quiescence_with_spawned_work() {
 	bubble(fn (mut b Bubble) {
 		done := chan bool{cap: 1}
-		b.spawn(fn (mut worker Bubble) {
+		b.spawn(fn [done] (mut worker Bubble) {
 			worker.sleep(2 * time.minute)
 			done <- true
 		})
@@ -57,11 +57,14 @@ fn test_wait_quiescence_with_spawned_work() {
 fn test_block_and_unblock_defer_quiescence() {
 	bubble(fn (mut b Bubble) {
 		release := chan bool{}
+		resumed_tracking := chan bool{}
 		resumed := chan bool{cap: 1}
-		b.spawn(fn (mut worker Bubble) {
+		b.spawn(fn [release, resumed_tracking, resumed] (mut worker Bubble) {
 			worker.block()
 			_ := <-release
 			worker.unblock()
+			// Confirm tracking resumed before the caller relies on wait().
+			resumed_tracking <- true
 			worker.sleep(4 * time.hour)
 			resumed <- true
 		})
@@ -69,6 +72,7 @@ fn test_block_and_unblock_defer_quiescence() {
 		b.wait()
 		assert b.elapsed() == 0
 		release <- true
+		<-resumed_tracking
 		b.wait()
 		assert b.elapsed() == 4 * time.hour
 		done := <-resumed
@@ -78,15 +82,20 @@ fn test_block_and_unblock_defer_quiescence() {
 
 fn test_timer_stop_and_reset() {
 	bubble(fn (mut b Bubble) {
+		mut active := b.new_timer(time.hour)
+		assert active.reset(5 * time.minute)
+		assert active.stop()
 		mut t := b.new_timer(time.second)
 		assert t.stop()
 		assert !t.stop()
-		assert t.reset(2 * time.second)
+		// reset reports whether the previous timer was still active.
+		assert !t.reset(2 * time.second)
 		assert b.elapsed() == 0
 		b.wait()
 		assert b.elapsed() == 2 * time.second
 		_ := <-t.c
 		assert !t.stop()
+		assert !t.reset(time.second)
 	})
 }
 
@@ -96,7 +105,8 @@ fn test_after_and_convenience_wrappers() {
 		assert current().id == b.id
 		wait()
 		assert elapsed() == 10 * time.minute
-		assert (<-ch).unix_nano() == now().unix_nano()
+		fired_at := <-ch
+		assert fired_at.unix_nano() == now().unix_nano()
 		sleep(time.second)
 		assert elapsed() == 10 * time.minute + time.second
 	})
@@ -106,7 +116,7 @@ fn test_nested_and_isolated_bubbles() {
 	bubble(fn (mut outer Bubble) {
 		outer.sleep(10 * time.second)
 		assert outer.elapsed() == 10 * time.second
-		bubble(fn (mut inner Bubble) {
+		bubble(fn [outer] (mut inner Bubble) {
 			assert inner.id != outer.id
 			assert inner.elapsed() == 0
 			inner.sleep(100 * time.hour)
@@ -127,7 +137,7 @@ fn test_explicit_run_and_sequential_bubbles() {
 		assert b.elapsed() == time.hour
 	})
 	second := new_bubble()
-	second.run(fn (mut b Bubble) {
+	second.run(fn [first] (mut b Bubble) {
 		assert b.elapsed() == 0
 		assert b.id != first.id
 		b.sleep(30 * time.second)
