@@ -20,7 +20,7 @@ $if amd64 || arm64 {
 	// load_float32x4 loads four lanes from src. It returns an error when src
 	// holds fewer than four elements.
 	pub fn load_float32x4(src []f32) !Float32x4 {
-		return Float32x4{ vec: simd.load_f32x4(src)? }
+		return Float32x4{ vec: simd.load_f32x4(src)! }
 	}
 
 	// add returns the lane-wise sum of a and b.
@@ -65,7 +65,7 @@ $if amd64 {
 	// load_int8x16 loads sixteen lanes from src. It returns an error when src
 	// holds fewer than sixteen elements.
 	pub fn load_int8x16(src []i8) !Int8x16 {
-		return Int8x16{ vec: simd.load_i8x16(src)? }
+		return Int8x16{ vec: simd.load_i8x16(src)! }
 	}
 
 	// add returns the lane-wise sum of a and b, wrapping on overflow.
@@ -109,7 +109,7 @@ $if amd64 {
 	// load_float64x8 loads eight lanes from src. It returns an error when src
 	// holds fewer than eight elements.
 	pub fn load_float64x8(src []f64) !Float64x8 {
-		return Float64x8{ vec: simd.load_f64x8(src)? }
+		return Float64x8{ vec: simd.load_f64x8(src)! }
 	}
 
 	// add returns the lane-wise sum of a and b.
