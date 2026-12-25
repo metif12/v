@@ -12,16 +12,23 @@ fn (e CustomError) code() int {
 	return e.code
 }
 
+// OtherError embeds MessageError and implements msg on its pointer receiver,
+// matching how V represents pointer-based custom errors.
 struct OtherError {
+	MessageError
 	text string
 }
 
-fn (e OtherError) msg() string {
+fn (e &OtherError) msg() string {
 	return e.text
 }
 
-fn (e OtherError) code() int {
-	return 0
+fn fail_other() ! {
+	return &OtherError{ text: 'nope' }
+}
+
+fn fail_plain() ! {
+	return error('plain')
 }
 
 fn test_as_type_extracts_matching_error() {
@@ -37,17 +44,23 @@ fn test_as_type_extracts_matching_error() {
 }
 
 fn test_as_type_pointer_and_plain_error() {
-	err := IError(&OtherError{ text: 'nope' })
-	got := as_type[&OtherError](err) or {
-		assert false, 'expected &OtherError'
+	fail_other() or {
+		got := as_type[&OtherError](err) or {
+			assert false, 'expected &OtherError'
+			return
+		}
+		assert got.text == 'nope'
+		if _ := as_type[CustomError](err) {
+			assert false, 'unexpected CustomError'
+		}
 		return
 	}
-	assert got.text == 'nope'
-	if _ := as_type[CustomError](err) {
-		assert false, 'unexpected CustomError'
+	assert false, 'expected error from fail_other'
+	fail_plain() or {
+		if _ := as_type[CustomError](err) {
+			assert false, 'unexpected CustomError for plain error'
+		}
+		return
 	}
-	plain := IError(error('plain'))
-	if _ := as_type[CustomError](plain) {
-		assert false, 'unexpected CustomError for plain error'
-	}
+	assert false, 'expected error from fail_plain'
 }

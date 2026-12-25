@@ -75,7 +75,7 @@ pub fn (b Buffer) peek(n int) []u8 {
 	if n <= 0 || b.pos >= b.buf.len {
 		return []u8{}
 	}
-	end := b.pos + n
+	mut end := b.pos + n
 	if end > b.buf.len || end < b.pos {
 		end = b.buf.len
 	}
