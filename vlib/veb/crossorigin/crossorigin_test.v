@@ -68,7 +68,7 @@ fn test_missing_fetch_site_default_deny_and_opt_in() {
 	assert_rejected(&p, &req, crossorigin.err_missing_fetch_site)
 
 	// Even an Origin matching Host does not bypass the default deny.
-	with_origin := make_request(.post, '', 'https://example.com', 'https://example.com/submit')
+	mut with_origin := make_request(.post, '', 'https://example.com', 'https://example.com/submit')
 	with_origin.host = 'example.com'
 	assert_rejected(&p, &with_origin, crossorigin.err_missing_fetch_site)
 

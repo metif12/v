@@ -28,6 +28,7 @@ enum PatternKind {
 }
 
 struct BypassPattern {
+mut:
 	method string // uppercase HTTP method, or '' for any method
 	kind   PatternKind
 	value  string // exact origin, suffix host, or path fragment
@@ -100,7 +101,8 @@ pub fn (mut p CrossOriginProtection) add_bypass_pattern(pattern string) ! {
 	}
 	mut method := ''
 	mut body := pattern
-	if space := pattern.index_u8(` `) {
+	space := pattern.index_u8(` `)
+	if space >= 0 {
 		prefix := pattern[..space]
 		if is_method_token(prefix) {
 			method = prefix
