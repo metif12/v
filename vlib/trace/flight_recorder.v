@@ -21,14 +21,12 @@ mut:
 
 // new_flight_recorder creates a FlightRecorder retaining at most max_events
 // events. Negative capacities are clamped to zero (no events are retained).
-pub fn new_flight_recorder(mut max_events int) &FlightRecorder {
-	if max_events < 0 {
-		max_events = 0
-	}
+pub fn new_flight_recorder(max_events int) &FlightRecorder {
+	capacity := if max_events < 0 { 0 } else { max_events }
 	return &FlightRecorder{
 		mutex:    sync.new_mutex()
-		events:   []Event{len: max_events}
-		capacity: max_events
+		events:   []Event{len: capacity}
+		capacity: capacity
 	}
 }
 

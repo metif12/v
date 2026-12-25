@@ -247,8 +247,9 @@ pub fn (r LeakReport) len() int {
 	return r.leaks.len
 }
 
-// init enables leak tracking when requested by the environment.
-fn init() {
+// init_leak_tracing enables leak tracking when requested by the environment.
+// Called from the module's single init() in init.v.
+fn init_leak_tracing() {
 	leak_tracing = os.getenv('V_GOROUTINE_LEAK_PROFILE') == '1'
 }
 
