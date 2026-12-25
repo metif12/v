@@ -17,6 +17,7 @@
 // declare additional stack references with leak_add_holder / leak_release_root.
 // Detection is opt-in and inert unless V_GOROUTINE_LEAK_PROFILE=1 or
 // set_leak_profile(true) is called.
+@[has_globals]
 module goroutines
 
 import os
@@ -37,7 +38,8 @@ pub struct LeakReport {
 
 // LeakChan is one channel tracked by the reachability analysis.
 struct LeakChan {
-	c       &Chan
+	c &Chan
+mut:
 	creator &Goroutine = unsafe { nil }
 	holders []int // goroutine ids explicitly declared to hold c
 }
@@ -181,7 +183,7 @@ pub fn leak_report() LeakReport {
 	// reachable channel can wake every goroutine waiting on it.
 	mut live_c := []bool{len: chans.len}
 	for {
-		changed := false
+		mut changed := false
 		for ci, entry in chans {
 			if !live_c[ci] && chan_has_live_holder(entry, live_g, live_gids, gs) {
 				live_c[ci] = true
@@ -212,7 +214,7 @@ pub fn leak_report() LeakReport {
 		if g.status != .waiting || live_g[voidptr(g)] || !is_chan_wait_reason(g.wait_reason) {
 			continue
 		}
-		primitive := 'unknown chan'
+		mut primitive := 'unknown chan'
 		if g.wait_reason.contains('(nil chan)') {
 			primitive = 'nil chan'
 		} else if voidptr(g) in blocked_chan {
@@ -239,7 +241,7 @@ pub fn (r LeakReport) format() string {
 	for leak in r.leaks {
 		b.write_string('  goroutine ${leak.gid}: ${leak.reason} on ${leak.primitive}\n')
 	}
-	return b.to_string()
+	return b.str()
 }
 
 // len returns the number of leaked goroutines in the report.
@@ -259,10 +261,13 @@ fn leak_track_new_chan(c &Chan) {
 	leak_mu.acquire()
 	defer { leak_mu.release() }
 	// get_current_g is @[unsafe]: it reinterprets the thread-local G pointer.
+	// Storing &Chan/&Goroutine references also requires unsafe in this tree.
 	creator := unsafe { get_current_g() }
-	leak_chans << LeakChan{
-		c:       c
-		creator: creator
+	unsafe {
+		leak_chans << LeakChan{
+			c:       c
+			creator: creator
+		}
 	}
 }
 
@@ -277,7 +282,10 @@ fn leak_entry_idx_unlocked(c &Chan, create bool) int {
 	if !create {
 		return -1
 	}
-	leak_chans << LeakChan{ c: c }
+	// Storing a &Chan reference in the registry requires unsafe in this tree.
+	unsafe {
+		leak_chans << LeakChan{ c: c }
+	}
 	return leak_chans.len - 1
 }
 

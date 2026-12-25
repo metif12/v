@@ -69,22 +69,23 @@ fn leak_test_finish(base_len int, gc_was_enabled bool) {
 	}
 }
 
-fn leak_test_parked_recv_gid(arg voidptr) u64 {
+@[unsafe]
+fn leak_test_parked_recv(arg voidptr) &Goroutine {
 	allgs_mu.acquire()
 	defer { allgs_mu.release() }
 	for g in allgs {
 		if g.status == .waiting && g.wait_reason == 'chan receive' && g.fn_arg == arg {
-			return g.id
+			return g
 		}
 	}
-	return 0
+	return unsafe { nil }
 }
 
-fn leak_test_gid_alive(gid u64) bool {
+fn leak_test_g_alive(gp &Goroutine) bool {
 	allgs_mu.acquire()
 	defer { allgs_mu.release() }
 	for g in allgs {
-		if g.id == gid && g.status != .dead {
+		if voidptr(g) == voidptr(gp) && g.status != .dead {
 			return true
 		}
 	}
@@ -233,31 +234,33 @@ fn test_leak_parked_goroutine() {
 	arg := &LeakTestArg{ c: c }
 	goroutine_create(voidptr(leak_test_blocked_recv), voidptr(arg), 0)
 
-	mut parked_gid := u64(0)
+	// The first worker goroutine can have id 0 (like main_g), so identify the
+	// parked goroutine by its pointer rather than by a non-zero id sentinel.
+	mut parked := unsafe { &Goroutine(nil) }
 	for _ in 0 .. 200 {
-		parked_gid = leak_test_parked_recv_gid(voidptr(arg))
-		if parked_gid != 0 {
+		parked = unsafe { leak_test_parked_recv(voidptr(arg)) }
+		if parked != unsafe { nil } {
 			break
 		}
 		time.sleep(time.millisecond)
 	}
-	assert parked_gid != 0, 'goroutine did not park on the channel'
+	assert parked != unsafe { nil }, 'goroutine did not park on the channel'
 	// main_g created c and still holds it: no leak yet.
-	assert !leak_test_find_leak(leak_report(), int(parked_gid))
+	assert !leak_test_find_leak(leak_report(), int(parked.id))
 
 	// Simulate main dropping its last reference to c. The local c is kept only
 	// so the test can close the channel and clean up the waiter afterwards.
 	leak_release_root(c)
 	r := leak_report()
-	entry := leak_test_entry(r, int(parked_gid))
+	entry := leak_test_entry(r, int(parked.id))
 	assert entry.reason == 'chan receive'
 	assert entry.primitive == 'chan #0 (recvq)'
 
 	// Unblock the waiter so the test leaves no permanently parked goroutine.
 	chan_close(c)
-	cleaned := false
+	mut cleaned := false
 	for _ in 0 .. 200 {
-		if !leak_test_gid_alive(parked_gid) {
+		if !leak_test_g_alive(parked) {
 			cleaned = true
 			break
 		}
