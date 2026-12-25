@@ -7,10 +7,6 @@ module root
 
 import os
 
-$if windows {
-	import strings
-}
-
 const escape_msg = 'os.root: path escapes root directory'
 
 // Root limits filesystem operations to a single directory tree.
@@ -77,8 +73,8 @@ fn is_within_root(root string, path string) bool {
 	mut r := root
 	mut p := path
 	$if windows {
-		r = strings.to_lower(root)
-		p = strings.to_lower(path)
+		r = root.to_lower()
+		p = path.to_lower()
 	}
 	prefix := r.trim_right(os.path_separator)
 	return p == prefix || p.starts_with(prefix + os.path_separator)
@@ -162,26 +158,34 @@ fn (r &Root) resolve(name string, follow_final bool) !string {
 		depth++
 	}
 	mut candidate := r.root
+	mut missing := []string{}
 	for idx, part in parts {
-		candidate = os.join_path_single(candidate, part)
+		next := os.join_path_single(candidate, part)
 		if idx == parts.len - 1 && !follow_final {
-			break
+			candidate = next
+			continue
 		}
-		if _ := os.lstat(candidate) {
-			resolved := os.real_path(candidate)
+		if _ := os.lstat(next) {
+			resolved := os.real_path(next)
 			if !is_within_root(r.root, resolved) {
 				return error('${escape_msg}: ${name}')
 			}
 			$if !windows {
-				if os.is_link(candidate) {
-					check_symlink_target(r.root, candidate, name)!
+				if os.is_link(next) {
+					check_symlink_target(r.root, next, name)!
 				}
 			}
 			candidate = resolved
 		} else {
-			// The remaining components do not exist yet; creation starts here.
+			// The remaining components do not exist yet; keep them lexically.
+			for j := idx; j < parts.len; j++ {
+				missing << parts[j]
+			}
 			break
 		}
+	}
+	for part in missing {
+		candidate = os.join_path_single(candidate, part)
 	}
 	return candidate
 }
@@ -236,7 +240,15 @@ pub fn (r &Root) lstat(name string) !os.Stat {
 
 // remove removes the named file, symbolic link or empty directory in the root.
 pub fn (r &Root) remove(name string) ! {
-	return os.rm(r.resolve(name, false)!)
+	path := r.resolve(name, false)!
+	$if windows {
+		// _wremove refuses empty directories; os.rmdir removes them and
+		// directory reparse points themselves on Windows.
+		if os.is_dir(path) {
+			return os.rmdir(path)
+		}
+	}
+	return os.rm(path)
 }
 
 // remove_all removes the named file or directory tree in the root.

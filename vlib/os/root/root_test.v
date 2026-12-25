@@ -47,10 +47,10 @@ fn test_file_operations() ! {
 	created.close()
 	assert r.read_file('created.txt')! == 'created'
 
-	mut appended := r.open_file('appended.txt', 'a')!
+	mut appended := r.open_file('appended.txt', 'ab')!
 	appended.write_string('line1\n')!
 	appended.close()
-	mut appended2 := r.open_file('appended.txt', 'a')!
+	mut appended2 := r.open_file('appended.txt', 'ab')!
 	appended2.write_string('line2')!
 	appended2.close()
 	assert r.read_file('appended.txt')! == 'line1\nline2'
@@ -65,8 +65,8 @@ fn test_file_operations() ! {
 
 	st := r.stat('hello.txt')!
 	assert st.size == 10
-	assert r.stat('.').mode != 0
-	assert r.lstat('hello.txt').size == 10
+	assert r.stat('.')!.mode != 0
+	assert r.lstat('hello.txt')!.size == 10
 
 	r.rename('hello.txt', 'renamed.txt')!
 	assert r.read_file('renamed.txt')! == 'hello root'
@@ -193,7 +193,7 @@ fn test_symlink_escapes() ! {
 		assert err.msg().contains('escapes root'), err.msg()
 	}
 	// Operations on the link itself do not follow it.
-	assert r.lstat('escape_file').mode != 0
+	assert r.lstat('escape_file')!.mode != 0
 	assert r.readlink('escape_file')! == secret
 	r.remove('escape_file')!
 
