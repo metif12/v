@@ -35,3 +35,8 @@ two bytes encoding `é` count as two bytes, not one character.
 
 `count` panics if its result exceeds the maximum `int`. `join`, `repeat`, and `replace`
 panic if their result length exceeds that limit, before allocating the result.
+
+## Buffer
+
+`Buffer.peek(n)` returns an independent copy of up to the next `n` unread bytes without
+advancing the read position. A nonpositive `n` or an empty buffer yields an empty slice.
