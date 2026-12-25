@@ -96,6 +96,7 @@ const auto_complete_commands = [
 	'doctor',
 	'download',
 	'env',
+	'fix',
 	'fmt',
 	'gret',
 	'git-fmt-hook',
