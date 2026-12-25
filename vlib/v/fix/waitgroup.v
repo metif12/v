@@ -2,17 +2,17 @@ module fix
 
 import v.flat
 
-// waitgroup_go_fixer modernizes `wg.add(1)` followed by an immediate
+// WaitgroupGoFixer modernizes `wg.add(1)` followed by an immediate
 // `go`/`spawn fn [mut wg] () { ...; wg.done() }()` into
 // `wg.go(fn [mut wg] () { ... })`.
 // wg.go performs the add(1) and calls done() when the callback returns.
-struct waitgroup_go_fixer {}
+struct WaitgroupGoFixer {}
 
-fn (f waitgroup_go_fixer) name() string {
+fn (f WaitgroupGoFixer) name() string {
 	return 'waitgroup_go'
 }
 
-fn (f waitgroup_go_fixer) edits(a &flat.FlatAst, source string) []Edit {
+fn (f WaitgroupGoFixer) edits(a &flat.FlatAst, source string) []Edit {
 	mut out := []Edit{}
 	for raw_id in a.file_node_ids {
 		collect_waitgroup_edits(a, source, flat.NodeId(raw_id), mut out)
@@ -25,17 +25,17 @@ fn collect_waitgroup_edits(a &flat.FlatAst, source string, id flat.NodeId, mut o
 		return
 	}
 	node := a.node(id)
-	if node.kind == .block {
-		stmts := a.children_of(node)
-		if stmts.len >= 2 {
-			for i in 0 .. stmts.len - 1 {
-				if edit := waitgroup_edit_at(a, source, stmts[i], stmts[i + 1]) {
-					out << edit
-				}
+	stmts := a.children_of(node)
+	// Function bodies attach statements directly; other blocks use a `.block`
+	// node. Checking child lists on every node covers both shapes.
+	if stmts.len >= 2 {
+		for i in 0 .. stmts.len - 1 {
+			if edit := waitgroup_edit_at(a, source, stmts[i], stmts[i + 1]) {
+				out << edit
 			}
 		}
 	}
-	for child in a.children_of(node) {
+	for child in stmts {
 		collect_waitgroup_edits(a, source, child, mut out)
 	}
 }
@@ -96,7 +96,10 @@ fn waitgroup_edit_at(a &flat.FlatAst, source string, add_stmt flat.NodeId, spawn
 	if fn_start < spawn_start || fn_end > spawn_end {
 		return none
 	}
-	if source[spawn_start..fn_start].trim_space() != '' || source[fn_end..spawn_end].trim_space() != '' {
+	keyword_end := spawn_start + spawn_expr.value.len
+	call_tail := source[fn_end..spawn_end].trim_space()
+	if keyword_end > fn_start || source[keyword_end..fn_start].trim_space() != ''
+		|| call_tail != '()' {
 		return none
 	}
 

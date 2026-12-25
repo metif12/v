@@ -52,12 +52,8 @@ pub fn default_registry() Registry {
 // default_fixers returns the bundled fixers in deterministic order.
 pub fn default_fixers() []Fixer {
 	mut fixers := []Fixer{}
-	fixers << waitgroup_go_fixer
-	{
-	}
-	fixers << bool_compare_fixer
-	{
-	}
+	fixers << WaitgroupGoFixer{}
+	fixers << BoolCompareFixer{}
 	return fixers
 }
 
@@ -155,11 +151,19 @@ fn parse_source(path string, source string) &flat.FlatAst {
 // merge_edits discards out-of-range edits and overlapping edits, returning a
 // list sorted by start offset. The first fixer to propose a range wins.
 fn merge_edits(proposed []Edit, source string) []Edit {
-	mut valid := proposed.filter(it.start >= 0 && it.end >= it.start && it.end <= source.len)
-	valid.sort(a.start < b.start || (a.start == b.start && a.end < b.end))
-	mut out := []Edit{cap: valid.len}
-	last_end := 0
-	for edit in valid {
+	mut remaining := proposed.filter(it.start >= 0 && it.end >= it.start && it.end <= source.len)
+	mut out := []Edit{cap: remaining.len}
+	mut last_end := 0
+	for remaining.len > 0 {
+		// Pick the earliest start, preserving proposal order for equal starts.
+		mut best := 0
+		for i in 1 .. remaining.len {
+			if remaining[i].start < remaining[best].start {
+				best = i
+			}
+		}
+		edit := remaining[best]
+		remaining.delete(best)
 		if edit.start < last_end {
 			continue
 		}

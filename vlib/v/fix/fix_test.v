@@ -3,7 +3,7 @@ module fix
 import os
 import v.flat
 
-fn check_apply(src string, expected string) {
+fn check_apply(src string, expected string) ! {
 	got := apply(src, 'sample.v')!
 	assert got == expected, 'expected:\n${expected}\ngot:\n${got}'
 }
@@ -17,7 +17,7 @@ fn main() {
 "
 	found := fixes(src, 'sample.v')!
 	assert found.len == 0
-	check_apply(src, src)
+	check_apply(src, src)!
 }
 
 fn test_waitgroup_go_with_go_keyword() {
@@ -47,15 +47,15 @@ fn main() {
 	assert found.len == 1
 	assert found[0].line == 5
 	assert found[0].message.contains('waitgroup_go')
-	check_apply(src, expected)
+	check_apply(src, expected)!
 	// Applying twice is a no-op.
-	check_apply(expected, expected)
+	check_apply(expected, expected)!
 }
 
 fn test_waitgroup_go_with_spawn_and_crlf() {
 	src := 'import sync\r\n\r\nfn main() {\r\n\tmut wg := sync.new_waitgroup()\r\n\twg.add(1)\r\n\tspawn fn [mut wg] () {\r\n\t\twg.done()\r\n\t}()\r\n\twg.wait()\r\n}\r\n'
 	expected := 'import sync\r\n\r\nfn main() {\r\n\tmut wg := sync.new_waitgroup()\r\n\twg.go(fn [mut wg] () {\r\n\t})\r\n\twg.wait()\r\n}\r\n'
-	check_apply(src, expected)
+	check_apply(src, expected)!
 }
 
 fn test_waitgroup_go_rejects_unsafe_shapes() {
@@ -115,7 +115,7 @@ fn test_waitgroup_go_rejects_unsafe_shapes() {
 		src := 'import sync\n\nfn main() {\n\tmut wg := sync.new_waitgroup()\n' + body + '\twg.wait()\n}\n'
 		found := fixes(src, 'sample.v')!
 		assert found.len == 0, 'unexpected fix for:\n${src}'
-		check_apply(src, src)
+		check_apply(src, src)!
 	}
 }
 
@@ -154,8 +154,8 @@ fn test_bool_compare() {
 	assert found.len == 4
 	assert found[0].line == 2
 	assert found[1].line == 5
-	check_apply(src, expected)
-	check_apply(expected, expected)
+	check_apply(src, expected)!
+	check_apply(expected, expected)!
 }
 
 fn test_bool_compare_keeps_comments() {
@@ -165,7 +165,7 @@ fn test_bool_compare_keeps_comments() {
 	}
 }
 "
-	check_apply(src, src)
+	check_apply(src, src)!
 }
 
 fn test_apply_file_dry_run_and_write() {
@@ -271,7 +271,7 @@ fn main() {
 }
 '
 	// Only the outer, earlier edit is applied; the nested one is skipped.
-	check_apply(src, expected)
+	check_apply(src, expected)!
 	// The remaining inner pattern is modernized on a second pass.
 	second_pass := 'import sync
 
@@ -286,16 +286,16 @@ fn main() {
 	wg2.wait()
 }
 '
-	check_apply(expected, second_pass)
+	check_apply(expected, second_pass)!
 }
 
-struct string_upgrade_fixer {}
+struct StringUpgradeFixer {}
 
-fn (f string_upgrade_fixer) name() string {
+fn (f StringUpgradeFixer) name() string {
 	return 'string_upgrade'
 }
 
-fn (f string_upgrade_fixer) edits(a &flat.FlatAst, source string) []Edit {
+fn (f StringUpgradeFixer) edits(a &flat.FlatAst, source string) []Edit {
 	mut out := []Edit{}
 	for raw_id in a.file_node_ids {
 		collect_string_upgrades(a, source, flat.NodeId(raw_id), mut out)
@@ -324,6 +324,6 @@ fn collect_string_upgrades(a &flat.FlatAst, source string, id flat.NodeId, mut o
 fn test_registry_accepts_custom_fixer() {
 	src := "fn main() {\n\tprintln('OLD')\n}\n"
 	expected := "fn main() {\n\tprintln('NEW')\n}\n"
-	got := default_registry().with(string_upgrade_fixer{}).apply(src, 'sample.v')!
+	got := default_registry().with(StringUpgradeFixer{}).apply(src, 'sample.v')!
 	assert got == expected, got
 }

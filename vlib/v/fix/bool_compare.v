@@ -2,15 +2,15 @@ module fix
 
 import v.flat
 
-// bool_compare_fixer removes redundant comparisons of a boolean condition
+// BoolCompareFixer removes redundant comparisons of a boolean condition
 // with `true` or `false`, e.g. `if enabled == true` becomes `if enabled`.
-struct bool_compare_fixer {}
+struct BoolCompareFixer {}
 
-fn (f bool_compare_fixer) name() string {
+fn (f BoolCompareFixer) name() string {
 	return 'bool_compare'
 }
 
-fn (f bool_compare_fixer) edits(a &flat.FlatAst, source string) []Edit {
+fn (f BoolCompareFixer) edits(a &flat.FlatAst, source string) []Edit {
 	mut out := []Edit{}
 	for raw_id in a.file_node_ids {
 		collect_bool_compare_edits(a, source, flat.NodeId(raw_id), mut out)
