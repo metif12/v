@@ -32,6 +32,13 @@ fn (mut g Generator) map_literal(node &flat.Node, mut state State) !Value {
 	mut key_type := Scalar.integer
 	mut element := Scalar.integer
 	name := node.value_text()
+	if g.opaque_maps && !g.in_contract && (name != '' || node.children_count > 0) {
+		return if name != '' {
+			g.unmodeled_map_literal(node, name, mut state)
+		} else {
+			g.unmodeled_entries(node, mut state)
+		}
+	}
 	if name.starts_with('map[string]') && g.has_variable_keys(node) {
 		return g.unmodeled_map_literal(node, name, mut state)
 	}
@@ -144,6 +151,7 @@ fn (mut g Generator) map_key(typ Scalar, id flat.NodeId, mut state State) !strin
 	if typ == .text {
 		if node.kind != .string_literal || g.source_text(node).contains('\\')
 			|| (!g.source_text(node).starts_with("'") && !g.source_text(node).starts_with('"')) {
+			g.map_overflow = true
 			return g.failure(node, 'expected an unescaped literal string key')
 		}
 		return node.value
@@ -216,11 +224,11 @@ fn (mut g Generator) map_contains(node &flat.Node, mut state State) !Value {
 	local_map := owner.kind == .ident
 		&& (state.bindings[owner.value] or { Binding{} }).value.typ == .dictionary
 	if !local_map {
-		// `x in values` compares `x` with elements; the result is unknown.
+		writes := g.memory_writes
 		operands := [g.a.child(node, 0), g.a.child(node, 1)]
 		active := operands.any(g.can_change(it))
 		mut marks := [g.order_mark(active, state)]
-		g.forget_value(operands[0], mut state)!
+		needle := g.forgotten_value(operands[0], mut state)!
 		if active {
 			marks << g.order_mark(true, state)
 			restart_operand(marks, mut state)
@@ -237,6 +245,8 @@ fn (mut g Generator) map_contains(node &flat.Node, mut state State) !Value {
 		if values.typ == .opaque || (values.element_type == .opaque
 			&& element_type_name(values.type_name) != 'string') {
 			g.unseen_effect(node, true, mut state)!
+		} else if !active && writes == g.memory_writes && !g.numbers_overload(.eq) {
+			if matched := g.array_membership(node, needle, values) { return matched }
 		}
 		return g.fresh_scalar(g.source_text(node), .boolean)
 	}
@@ -247,7 +257,10 @@ fn (mut g Generator) map_contains(node &flat.Node, mut state State) !Value {
 }
 
 fn (mut g Generator) map_store(node &flat.Node, table Value, key string, value Value, path string) !Value {
-	if table.entries.len >= max_map_entries { return g.failure(node, 'map write budget exceeded') }
+	if table.entries.len >= max_map_entries {
+		g.map_overflow = true
+		return g.failure(node, 'map write budget exceeded')
+	}
 	payload := g.convert_value(node, value, table.element_type, '')!
 	exists := g.map_find(table, key).present
 	length := g.define('(ite ${exists} ${table.length} (bvadd ${table.length} (_ bv1 ${g.word_bits})))', .integer)
@@ -302,9 +315,115 @@ fn (mut g Generator) merge_map(node &flat.Node, condition string, original Value
 	for entry in right.entries[common..] {
 		entries << MapEntry{ ...entry, path: g.path_and(negate(condition), entry.path) }
 	}
-	if entries.len > max_map_entries { return g.failure(node, 'map write budget exceeded') }
+	if entries.len > max_map_entries {
+		g.map_overflow = true
+		return g.failure(node, 'map write budget exceeded')
+	}
 	length := g.define('(ite ${condition} ${left.length} ${right.length})', .integer)
 	return Value{ ...original, entries: entries, length: length.term }
+}
+
+// A search function maps a value to a possible first occurrence in one
+// immutable SMT array. Equal keys share the same index. The function can
+// always choose the first match, or any index if there is no match.
+struct ArraySearch {
+	symbol string
+	slot   int
+}
+
+struct ArrayCell {
+	array      string
+	index      string
+	slot       int
+	definition string
+}
+
+// A loop or defer translation can discard declarations and reuse their slots.
+fn (g &Generator) live_array_search(array string) ?string {
+	search := g.array_searches[array] or { return none }
+	if search.slot >= g.definitions.len
+		|| !g.definitions[search.slot].starts_with('(declare-fun ${search.symbol} ') {
+		return none
+	}
+	return search.symbol
+}
+
+// A known cell witnesses a match at or before its index. This holds even
+// outside the logical length of a branch, since SMT arrays are total and
+// the membership test separately checks the index against its own length.
+fn (mut g Generator) link_array_cell(search string, array string, index string) {
+	cell := '(select ${array} ${index})'
+	first := '(${search} ${cell})'
+	g.definitions << '(assert (and (bvule ${first} ${index}) (= (select ${array} ${first}) ${cell})))'
+}
+
+// Missing a cell before the first search only loses precision.
+const max_array_cells = 256
+
+// Record immediately after defining the read or store. Its definition
+// identifies the index as live even after speculative loop translation.
+fn (mut g Generator) record_array_cell(array string, index string) {
+	if search := g.live_array_search(array) {
+		g.link_array_cell(search, array, index)
+	} else if g.array_cells.len < max_array_cells {
+		g.array_cells << ArrayCell{
+			array:      array
+			index:      index
+			slot:       g.definitions.len - 1
+			definition: g.definitions.last()
+		}
+	}
+}
+
+fn (mut g Generator) symbolic_array_membership(node &flat.Node, key string, values Value) Value {
+	search := g.live_array_search(values.term) or {
+		symbol := 'find${g.next_symbol}'
+		g.next_symbol++
+		g.array_searches[values.term] = ArraySearch{ symbol: symbol, slot: g.definitions.len }
+		g.definitions << '(declare-fun ${symbol} (${g.sort(values.element_type)}) ${g.sort(.integer)})'
+		// The first cell also covers nonempty arrays with a uniform initializer.
+		g.link_array_cell(symbol, values.term, g.zero_term(.integer))
+		for cell in g.array_cells {
+			if cell.array == values.term && cell.slot < g.definitions.len
+				&& g.definitions[cell.slot] == cell.definition {
+				g.link_array_cell(symbol, values.term, cell.index)
+			}
+		}
+		symbol
+	}
+	index := '(${search} ${key})'
+	element := g.read_named_element('', values, index)
+	result := g.define('(and (bvult ${index} ${values.length}) (= ${element.term} ${key}))', .boolean)
+	g.inputs << Input{ name: g.source_text(node), symbol: result.term, type_name: 'bool' }
+	return result
+}
+
+// array_membership expands a bounded search. A branch can select a shorter
+// array, so only cells below the current length participate in the search.
+fn (mut g Generator) array_membership(node &flat.Node, needle Value, values Value) ?Value {
+	if !values.element_type.is_scalar() || !needle.typ.is_scalar() || needle.promoted
+		|| needle.term == '' {
+		return none
+	}
+	bound := g.sequence_bound(values)
+	if bound == 0 { return Value{ typ: .boolean, term: 'false' } }
+	// Use only conversions that preserve the value being compared.
+	key := g.coerce(node, needle, values.element_type, true) or { return none }
+	if bound < 0 || bound > max_copied_elements {
+		return g.symbolic_array_membership(node, key.term, values)
+	}
+	exact := constant_length(values.length) == bound
+	name := g.source_text(g.a.child_node(node, 1))
+	mut matches := []string{cap: bound}
+	for i in 0 .. bound {
+		index := '(_ bv${i} ${g.word_bits})'
+		// Never print a possibly absent cell as a counterexample input.
+		label := if exact { '${name}[${i}]' } else { '' }
+		element := g.read_named_element(label, values, index)
+		equal := '(= ${element.term} ${key.term})'
+		matches << if exact { equal } else { '(and (bvult ${index} ${values.length}) ${equal})' }
+	}
+	return g.define('(or ${matches.join(' ')})', .boolean)
 }
 
 // literal_membership translates `x in [a, b, c]` as `x == a || x == b || x == c`.
@@ -336,8 +455,29 @@ fn (mut g Generator) literal_membership(node &flat.Node, mut state State) !Value
 		if active { state.path = g.path_and(established, state.path) }
 		return g.fresh_scalar(g.source_text(node), .boolean)
 	}
-	if !needle.typ.is_scalar() && needle.typ != .text {
+	if !needle.typ.is_scalar() && needle.typ !in [.text, .opaque] {
 		return g.failure(node, 'membership in an array literal requires a scalar value')
+	}
+	if !g.in_contract && g.constant_stack.len == 0
+		&& (needle.typ == .opaque || g.a.children_of(literal).any(g.can_change(it)
+			&& !(needle.typ == .text && !g.moves_target(it)) && !g.is_c_flags(it, state))) {
+		// Whether an element is evaluated, and what it equals, is not known.
+		for id in g.a.children_of(literal) {
+			reached := g.fresh_scalar(g.source_text(g.a.node(id)), .boolean).term
+			mut yes := State{
+				bindings: state.bindings.clone()
+				path:     g.path_and(state.path, reached)
+			}
+			no := State{
+				bindings: state.bindings.clone()
+				path:     g.path_and(state.path, negate(reached))
+			}
+			g.forget_value(id, mut yes)!
+			g.merge_states(node, reached, yes, no, mut state)!
+		}
+		if needle.typ == .opaque { g.unseen_effect(node, true, mut state)! }
+		if active { state.path = g.path_and(established, state.path) }
+		return g.fresh_scalar(g.source_text(node), .boolean)
 	}
 	mut matched := 'false'
 	for id in g.a.children_of(literal) {
