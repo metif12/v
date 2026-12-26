@@ -63,22 +63,31 @@ pub fn (eb &EventBus[T]) has_subscriber(name T) bool {
 
 // publish an event with provided Params & name.
 fn (mut pb Publisher[T]) publish(name T, sender voidptr, args voidptr) {
-	mut handled_receivers := map[voidptr]bool{}
-	mut found_onces := 0
+	// Snapshot the matching handlers before calling any of them. A handler may
+	// subscribe, unsubscribe or clear the registry while publish runs; iterating
+	// the live slice would then read a moved or freed buffer.
+	mut snapshot := []EventHandler[T]{}
+	mut found_onces := false
 	for event in pb.registry.events {
 		if event.name == name {
+			snapshot << event
 			if event.once {
-				found_onces++
+				found_onces = true
 			}
-			if handled_receivers[event.receiver] {
-				continue
-			}
-			event.handler(event.receiver, args, sender)
-			handled_receivers[event.receiver] = true
 		}
 	}
-	if found_onces > 0 {
+	// Retire once handlers from the live registry before invoking any handler,
+	// so reentrant subscriptions made by a handler are not erased afterwards.
+	if found_onces {
 		pb.registry.events = pb.registry.events.filter(!(it.name == name && it.once))
+	}
+	mut handled_receivers := map[voidptr]bool{}
+	for event in snapshot {
+		if handled_receivers[event.receiver] {
+			continue
+		}
+		event.handler(event.receiver, args, sender)
+		handled_receivers[event.receiver] = true
 	}
 }
 
