@@ -27,6 +27,12 @@ fn build_program(name string, source string) os.Result {
 	return compile_generic_program(name, source, [])
 }
 
+fn check_and_build_generic_literal(name string, source string) []os.Result {
+	check := spawn check_program(name, source)
+	build := build_program_with_env(name, source, ['V_CHECK_INSTANCES_IN_BUILD=0'])
+	return [check.wait(), build]
+}
+
 fn test_required_fields_in_empty_generic_struct_literals() {
 	source := '
 struct Config {
@@ -43,15 +49,14 @@ fn main() {
 	assert make_default[Config]().count == 42
 }
 '
-	checked := check_program('missing_required_generic_field', source)
-	built := build_program_with_env('missing_required_generic_field', source, [
-		'V_CHECK_INSTANCES_IN_BUILD=0',
-	])
-	for result in [checked, built] {
+	zero_source := source.replace('return T{}', 'return $zero(T)')
+	zero := spawn compile_generic_program('explicit_generic_zero', zero_source, ['run'])
+	results := check_and_build_generic_literal('missing_required_generic_field', source)
+	valid := zero.wait()
+	for result in results {
 		assert result.exit_code != 0, result.output
 		assert result.output.contains('field `Config.name` must be initialized'), result.output
 	}
-	valid := compile_generic_program('explicit_generic_zero', source.replace('return T{}', 'return $zero(T)'), ['run'])
 	assert valid.exit_code == 0, valid.output
 }
 
@@ -108,11 +113,7 @@ fn main() {
 	_ = generic_default[Reference]()
 }
 '
-	checked := check_program('struct_literal_parity', source)
-	built := build_program_with_env('struct_literal_parity', source, [
-		'V_CHECK_INSTANCES_IN_BUILD=0',
-	])
-	for result in [checked, built] {
+	for result in check_and_build_generic_literal('struct_literal_parity', source) {
 		assert result.exit_code != 0, result.output
 		assert result.output.count('field `Config.name` must be initialized') == 3, result.output
 		assert result.output.contains('unknown field `missing`'), result.output
@@ -146,11 +147,7 @@ fn main() {
 	_ = bad_base[Config](Wrong{})
 }
 '
-	checked := check_program('generic_spread_errors', source)
-	built := build_program_with_env('generic_spread_errors', source, [
-		'V_CHECK_INSTANCES_IN_BUILD=0',
-	])
-	for result in [checked, built] {
+	for result in check_and_build_generic_literal('generic_spread_errors', source) {
 		assert result.exit_code != 0, result.output
 		assert result.output.contains('unknown field `missing`'), result.output
 		assert result.output.contains('cannot assign to field `count`: expected `int`, not `string`'), result.output
@@ -210,8 +207,7 @@ fn sum[T](items []T) int {
 }
 fn main() { assert sum([make[Item]()]) == 3 }
 '
-	result := compile_generic_program('deferred_literal_callback', valid, ['run'])
-	assert result.exit_code == 0, result.output
+	run := spawn compile_generic_program('deferred_literal_callback', valid, ['run'])
 	invalid := '
 struct Item { count int }
 fn make[T]() T {
@@ -220,11 +216,9 @@ fn make[T]() T {
 }
 fn main() { _ = make[Item]() }
 '
-	bad := build_program_with_env('deferred_literal_invalid', invalid, [
+	build := spawn build_program_with_env('deferred_literal_invalid', invalid, [
 		'V_CHECK_INSTANCES_IN_BUILD=0',
 	])
-	assert bad.exit_code != 0, bad.output
-	assert bad.output.contains('unknown field `missing`'), bad.output
 	bad_callback := check_program('callback_iteration_invalid', '
 fn each[T](items []T) {
 	get := fn [items] [T] () []T { return items.len }
@@ -232,6 +226,11 @@ fn each[T](items []T) {
 }
 fn main() { each([1]) }
 ')
+	result := run.wait()
+	bad := build.wait()
+	assert result.exit_code == 0, result.output
+	assert bad.exit_code != 0, bad.output
+	assert bad.output.contains('unknown field `missing`'), bad.output
 	assert bad_callback.exit_code != 0, bad_callback.output
 	assert bad_callback.output.contains('cannot use `int` as type `[]int`'), bad_callback.output
 }
@@ -1554,7 +1553,9 @@ fn test_a_build_checks_the_instances_in_a_compiler_process_where_it_cannot_fork(
 		"	println(show(User{ name: 'a' }))
 }
 "
-	res := build_program_with_env('invalid_build_process', source, env)
+	invalid := spawn build_program_with_env('invalid_build_process', source, env)
+	valid := build_program_with_env('layout_valid_build_process', layout_program + '}\n', env)
+	res := invalid.wait()
 	assert res.exit_code != 0, res.output
 	assert !res.output.contains('C compilation error'), res.output
 	// The warning of the build is printed once, by the build.
@@ -1566,7 +1567,6 @@ fn test_a_build_checks_the_instances_in_a_compiler_process_where_it_cannot_fork(
 	assert errors.filter(it in layout_errors) == layout_errors, res.output
 	assert errors.filter(it in container_errors) == container_errors, res.output
 	assert errors.any(it.starts_with('61:11: type `User` has no field named `nme`')), res.output
-	valid := build_program_with_env('layout_valid_build_process', layout_program + '}\n', env)
 	assert valid.exit_code == 0, valid.output
 	assert error_lines(valid.output) == [], valid.output
 }
@@ -1746,14 +1746,26 @@ fn test_instances_accept_valid_concrete_types() {
 		'arguments': valid_argument_program
 		'layouts':   valid_layout_program()
 	}, valid_return_program)
-	for args in [['-check'], ['-o', os.join_path(dir, 'main')]] {
-		res := os.exec([@VEXE, '-nocolor', ...args, dir])
+	check := spawn os.exec([@VEXE, '-nocolor', '-check', dir])
+	build := os.exec([@VEXE, '-nocolor', '-o', os.join_path(dir, 'main'), dir])
+	for res in [check.wait(), build] {
 		assert res.exit_code == 0, res.output
 		assert error_lines(res.output) == [], res.output
 	}
 }
 
-fn run_concrete_instance_rejections(sources map[string]string, check bool) os.Result {
+fn run_concrete_instance_rejections(check bool) os.Result {
+	mut sources := {
+		'instance_expr':        invalid_expression_program
+		'wrong_returns':        return_program
+		'wrong_arguments':      call_arg_program
+		'wrong_layouts':        invalid_layout_program()
+		'map_and_comptime_for': invalid_map_cast_program()
+	}
+	if check {
+		sources['missing_members'] = missing_member_program
+		sources['line_directive'] = line_directive_program
+	}
 	mode := if check { 'check' } else { 'build' }
 	dir := os.join_path(os.vtmp_dir(), 'v_concrete_instance_rejections_${mode}_${os.getpid()}')
 	os.mkdir_all(dir) or { panic(err) }
@@ -1790,19 +1802,9 @@ fn test_instances_reject_invalid_concrete_types() {
 		'29:10: cannot use `[]CastInput` as type `[]CastOutput` in return argument',
 		'37:20: cannot use `[]CastInput` as `[]CastOutput` in argument 1 to `take_bars`',
 	]
-	for check in [true, false] {
-		mut sources := {
-			'instance_expr':        invalid_expression_program
-			'wrong_returns':        return_program
-			'wrong_arguments':      call_arg_program
-			'wrong_layouts':        invalid_layout_program()
-			'map_and_comptime_for': invalid_map_cast_program()
-		}
-		if check {
-			sources['missing_members'] = missing_member_program
-			sources['line_directive'] = line_directive_program
-		}
-		res := run_concrete_instance_rejections(sources, check)
+	check := spawn run_concrete_instance_rejections(true)
+	build := run_concrete_instance_rejections(false)
+	for i, res in [check.wait(), build] {
 		assert res.exit_code == 1, res.output
 		assert !res.output.contains('C compilation error'), res.output
 
@@ -1824,7 +1826,8 @@ fn test_instances_reject_invalid_concrete_types() {
 
 		mut expected_count := expressions.len + return_errors.len + call_arg_errors.len +
 			map_errors.len + layout.len
-		if check {
+		// Only the -check fixture includes missing members and a line directive.
+		if i == 0 {
 			members := error_lines(res.output, 'missing_members.v')
 			assert members.len == 5, res.output
 			assert '11:11: `int` has no property `name`' in members, res.output
@@ -1870,9 +1873,6 @@ fn first_routes[T](x T) int {
 	return 0
 }
 "
-	check := check_program('map_cast_comptime_for_valid_check', source)
-	assert check.exit_code == 0, check.output
-	assert error_lines(check.output) == [], check.output
 	dir := os.join_path(os.vtmp_dir(), 'v_run_generic_instances_map_cast_comptime_for_${os.getpid()}')
 	os.mkdir_all(dir) or { panic(err) }
 	defer {
@@ -1880,7 +1880,11 @@ fn first_routes[T](x T) int {
 	}
 	path := os.join_path(dir, 'main.v')
 	os.write_file(path, generic_prelude + source) or { panic(err) }
-	res := os.exec(['env', @VEXE, '-nocolor', 'run', path])
+	run := spawn os.exec(['env', @VEXE, '-nocolor', 'run', path])
+	check := check_program('map_cast_comptime_for_valid_check', source)
+	res := run.wait()
+	assert check.exit_code == 0, check.output
+	assert error_lines(check.output) == [], check.output
 	assert res.exit_code == 0, res.output
 	assert res.output.split_into_lines() == ["{'a': 7}", '[Bar{', '    b: 1', '}]', '1', "['/', '/x']",
 		'1'], res.output
