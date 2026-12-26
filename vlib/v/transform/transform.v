@@ -13449,7 +13449,15 @@ fn (mut t Transformer) transform_fn_body(fn_idx int) {
 			} else {
 				// The parameter's value is `?&T`; the body reads it as `?T` (see
 				// mut_optional_view_param).
-				storage_typ := t.mut_optional_param_value_type(typ)
+				mut storage_typ := t.mut_optional_param_value_type(typ)
+				// Keep the declared payload alias (`?UserId` -> `?&UserId`) when it
+				// denotes the same type as the normalized parameter spelling, so
+				// the lowered option literals match the emitted parameter typedef.
+				alias_storage := t.mut_optional_param_value_type(raw_source_typ)
+				if alias_storage != 0
+					&& t.normalize_type_alias(alias_storage) == t.normalize_type_alias(storage_typ) {
+					storage_typ = alias_storage
+				}
 				raw_source_typ = t.mut_optional_param_view_type(raw_source_typ)
 				typ = if view_typ := mut_optional_param_storage_view(storage_typ, raw_source_typ) {
 					mut_optional_storage = storage_typ
@@ -24891,6 +24899,14 @@ fn (mut t Transformer) transform_call_expr(id NodeId, node Node) NodeId {
 	outer_writebacks := t.mut_optional_call_writebacks
 	t.mut_optional_call_writebacks = []NodeId{}
 	result := t.transform_call_expr_inner(id, node)
+	if !isnil(t.tc) && t.tc.autofree_enabled() && !t.cur_fn_manualfree && result >= 0
+		&& (t.fn_value_call_return_type(node) != none || t.interface_method_call_decl(node) != none) {
+		ret_type := t.node_type(result)
+		if ret_type != 0 && t.tc.ownership_type_requires_destruction(t.tc.parse_type(ret_type))
+			&& t.fn_value_call_arg_may_alias_local(node, ret_type) {
+			return t.make_compiler_default_borrowed_clone_value(result, ret_type, true)
+		}
+	}
 	writebacks := t.mut_optional_call_writebacks
 	t.mut_optional_call_writebacks = outer_writebacks
 	if writebacks.len == 0 { return result }
