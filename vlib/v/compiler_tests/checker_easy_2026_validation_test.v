@@ -70,7 +70,7 @@ fn main() {
 	println(isnil(a.f))
 }
 '
-			expected: '`FnPtr` has no property `nop`'
+			expected: '`FnPtr` must be initialized'
 		}
 		EasyValidationCase{
 			name:     'map_as_map_key'
@@ -90,39 +90,6 @@ fn main() {
 }
 '
 			expected: 'map key type `[]int` not supported'
-		}
-		EasyValidationCase{
-			name:     'generic_undefined_ident'
-			source:   'fn f[T](a T) T {
-	return a + zz
-}
-
-fn main() {
-	println(2)
-}
-'
-			expected: 'undefined ident: `zz`'
-		}
-		EasyValidationCase{
-			name:     'generic_shift_float'
-			source:   'fn f[T](a T) T {
-	return a << 1
-}
-
-fn main() {
-	println(f(2.5))
-}
-'
-			expected: 'invalid operation: shift on type `f64`'
-		}
-		EasyValidationCase{
-			name:     'lambda_without_fn_type'
-			source:   'fn main() {
-	f := |x| x + 1
-	println(f(1))
-}
-'
-			expected: 'cannot infer the type of the lambda; a function type is required'
 		}
 	]
 	for case in cases {

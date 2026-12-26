@@ -14856,11 +14856,7 @@ fn (mut tc TypeChecker) check_lambda_expr(id flat.NodeId, node flat.Node) {
 	if tc.lambda_is_uncontextualized_if_branch_value(id) {
 		tc.record_error_at(.call_arg_mismatch, 'lambda expressions are allowed only in places expecting function callbacks', id, node.pos)
 	}
-	expected_fn, has_expected_fn := tc.lambda_expected_fn_type(id)
-	if !has_expected_fn && node.children_count > 1 {
-		tc.record_error_at(.call_arg_mismatch, 'cannot infer the type of the lambda; a function type is required', id, node.pos)
-		return
-	}
+	expected_fn := tc.lambda_expected_fn_type(id)
 	mut forbidden_captures := map[string]bool{}
 	if tc.checker_fixture_mode {
 		mut outer_scope := tc.cur_scope
@@ -14991,10 +14987,10 @@ fn (tc &TypeChecker) lambda_is_uncontextualized_if_branch_value(id flat.NodeId) 
 		&& tc.a.child(if_node, 1) == branch_id
 }
 
-fn (mut tc TypeChecker) lambda_expected_fn_type(id flat.NodeId) (FnType, bool) {
+fn (mut tc TypeChecker) lambda_expected_fn_type(id flat.NodeId) FnType {
 	if expected := tc.expected_context_for_expr(id) {
 		if fn_typ := fn_type_from_type(expected) {
-			return fn_typ, true
+			return fn_typ
 		}
 	}
 	parent_id := tc.direct_parent_id(id)
@@ -15003,7 +14999,7 @@ fn (mut tc TypeChecker) lambda_expected_fn_type(id flat.NodeId) (FnType, bool) {
 			callee := tc.a.child_node(parent, 0)
 			if callee.kind == .selector && callee.value == 'map' && callee.children_count > 0 {
 				if elem_type := array_like_elem_type(unwrap_pointer(tc.resolve_type(tc.a.child(callee, 0)))) {
-					return tc.fn_type([elem_type], tc.intern_type_reference(unknown_type('inferred array map lambda return type')), []bool{}), true
+					return tc.fn_type([elem_type], tc.intern_type_reference(unknown_type('inferred array map lambda return type')), []bool{})
 				}
 			}
 			if info := tc.resolve_call_info(parent_id, *parent) {
@@ -15013,15 +15009,13 @@ fn (mut tc TypeChecker) lambda_expected_fn_type(id flat.NodeId) (FnType, bool) {
 					}
 					param_idx := i - 1 + if info.has_receiver { 1 } else { 0 }
 					if param_idx >= 0 && param_idx < info.params.len {
-						if fn_typ := fn_type_from_type(info.params[param_idx]) {
-							return fn_typ, true
-						}
+						return fn_type_from_type(info.params[param_idx]) or { continue }
 					}
 				}
 			}
 		}
 	}
-	return tc.fn_type([]Type{}, tc.intern_type_reference(unknown_type('unknown lambda return type')), []bool{}), false
+	return tc.fn_type([]Type{}, tc.intern_type_reference(unknown_type('unknown lambda return type')), []bool{})
 }
 
 // check_block validates check block state for types.

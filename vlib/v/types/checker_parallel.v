@@ -2028,6 +2028,7 @@ fn (mut tc TypeChecker) finish_semantic_checks(final_file string, final_module s
 		}
 		tc.defer_ierror_gating = false
 	}
+	tc.check_duplicate_labels()
 	tc.discard_cascading_fn_redefinition_diagnostics()
 	tc.sort_parallel_check_errors()
 	tc.restore_type_cache_base()

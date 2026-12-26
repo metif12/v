@@ -13271,6 +13271,7 @@ pub fn (mut tc TypeChecker) check_semantics() {
 		}
 	}
 	tc.check_test_file_has_test_fn()
+	tc.check_duplicate_labels()
 	tc.check_selective_builtin_import_diagnostics()
 	tc.check_unused_import_diagnostics()
 	tc.discard_cascading_fn_redefinition_diagnostics()
@@ -13759,7 +13760,6 @@ fn (tc &TypeChecker) fn_declaration_source_signature(node flat.Node, pos token.P
 }
 
 fn (mut tc TypeChecker) check_goto_labels() {
-	tc.check_duplicate_labels()
 	if !tc.has_goto_nodes {
 		return
 	}
@@ -13804,33 +13804,46 @@ fn (mut tc TypeChecker) check_goto_labels() {
 // check_duplicate_labels reports label redefinitions within one function or
 // script before code generation emits duplicate C labels.
 fn (mut tc TypeChecker) check_duplicate_labels() {
-	for index in tc.top_level_idx {
-		node := tc.a.node(flat.NodeId(index))
-		if node.kind == .fn_decl || node.kind == .file {
-			mut labels := map[string]bool{}
-			tc.check_duplicate_labels_in(flat.NodeId(index), mut labels)
+	if !tc.node_indexes_trusted || tc.preflight_index_nodes_len != tc.a.nodes.len {
+		return
+	}
+	mut seen := map[string]bool{}
+	for i in tc.a.user_code_start .. tc.a.nodes.len {
+		node := tc.a.nodes[i]
+		if node.kind != .label_stmt || node.value.len == 0 {
+			continue
+		}
+		owner := tc.enclosing_label_owner(flat.NodeId(i))
+		key := '${int(owner)}:${node.value}'
+		if seen[key] {
+			// Diagnostic filtering is keyed on `cur_file`, which at this point
+			// may still name the last parsed library file.
+			prev_file := tc.cur_file
+			if src := tc.a.source_files[node.pos.id] {
+				tc.cur_file = src.name
+			}
+			tc.record_error_at(.unknown_ident, 'label `${node.value}` is already defined',
+				flat.NodeId(i), node.pos)
+			tc.cur_file = prev_file
+		} else {
+			seen[key] = true
 		}
 	}
 }
 
-fn (mut tc TypeChecker) check_duplicate_labels_in(id flat.NodeId, mut labels map[string]bool) {
-	node := tc.a.node(id)
-	for child_id in tc.a.children_of(node) {
-		child := tc.a.node(child_id)
-		if child.kind in [.fn_decl, .fn_literal, .lambda_expr] {
-			mut nested_labels := map[string]bool{}
-			tc.check_duplicate_labels_in(child_id, mut nested_labels)
-			continue
+fn (tc &TypeChecker) enclosing_label_owner(id flat.NodeId) flat.NodeId {
+	mut current := id
+	for tc.valid_node_id(current) {
+		if tc.a.nodes[int(current)].kind in [.fn_decl, .file] {
+			return current
 		}
-		if child.kind == .label_stmt && child.value.len > 0 {
-			if labels[child.value] {
-				tc.record_error_at(.unknown_ident, 'label `${child.value}` is already defined', child_id, child.pos)
-			} else {
-				labels[child.value] = true
-			}
+		parent := tc.direct_parent_id(current)
+		if parent == current {
+			break
 		}
-		tc.check_duplicate_labels_in(child_id, mut labels)
+		current = parent
 	}
+	return flat.NodeId(0)
 }
 
 fn (mut tc TypeChecker) check_goto_boundary(id flat.NodeId) {

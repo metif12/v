@@ -8174,16 +8174,16 @@ fn (mut tc TypeChecker) check_generic_fn_struct_init_type_args(node flat.Node) {
 // unsupported_map_key_type returns the first map key type in `key` that the
 // generated map implementation cannot hash and compare: struct, dynamic array
 // and map keys. Fixed arrays of supported element types remain valid keys.
-pub fn unsupported_map_key_type(key &Type) ?Type {
-	clean := unalias_type(key)
+pub fn unsupported_map_key_type(key Type) ?Type {
+	clean := unalias_type(&key)
 	match clean {
 		Struct {
 			if key.source_type_id() != comptime_source_type_any {
-				return *clean
+				return key
 			}
 		}
 		Array, Map {
-			return *clean
+			return key
 		}
 		ArrayFixed {
 			return unsupported_map_key_type(clean.elem_type)
