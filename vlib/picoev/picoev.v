@@ -286,8 +286,9 @@ fn raw_callback(fd int, events int, context voidptr) {
 			}
 			assert pret == -2
 			// request is incomplete, continue the loop
-			if pv.idx[fd] == sizeof(request_buffer) {
+			if pv.idx[fd] >= pv.max_read {
 				pv.error_callback(pv.user_data, req, mut &res, error('RequestIsTooLongError'))
+				pv.close_conn(fd)
 				return
 			}
 		}
