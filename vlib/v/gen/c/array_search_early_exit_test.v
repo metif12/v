@@ -105,8 +105,8 @@ fn search_probe_body(generated string, name string) string {
 
 fn assert_search_early_exit_and_direct_access(flags []string, name string) ! {
 	generated := search_probe_generate(flags, name)!
-	for fn_name in ['main__contains_direct', 'main__contains_plain', 'main__contains_method',
-		'main__index_u32', 'main__last_index_u32'] {
+	for fn_name in ['contains_direct', 'contains_plain', 'contains_method', 'index_u32',
+		'last_index_u32'] {
 		body := search_probe_body(generated, fn_name)
 		assert body.contains('break;'), '${fn_name} did not break on match:\n${body}'
 		assert !body.contains('array_get('), '${fn_name} did not index directly:\n${body}'

@@ -4,7 +4,9 @@ struct CountedProbe {
 }
 
 fn (a CountedProbe) == (b CountedProbe) bool {
-	*a.calls = *a.calls + 1
+	unsafe {
+		*a.calls = *a.calls + 1
+	}
 	return a.id == b.id
 }
 
