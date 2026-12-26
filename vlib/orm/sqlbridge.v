@@ -106,6 +106,9 @@ pub fn (mut q SqlQuery) having_expr(expr SqlExpr) &SqlQuery {
 	return q
 }
 
+// order appends an ORDER BY expression that is emitted verbatim into the SQL.
+// Only pass trusted, developer-authored SQL text (e.g. a fixed column name or
+// expression); never pass untrusted request data here.
 pub fn (mut q SqlQuery) order(expr string, desc bool) &SqlQuery {
 	q.order_by << SqlOrderItem{ expr: expr, desc: desc }
 	return q
@@ -180,6 +183,8 @@ pub fn sql_query_from_select(cfg SelectConfig, where QueryData, data QueryData) 
 		q.where = sql_expr_from_data(where)
 	}
 	if cfg.has_order {
+		// An order containing '(' is a raw SQL expression emitted verbatim and
+		// must be developer-authored/trusted; plain names are quoted and escaped.
 		expr := if cfg.order.contains('(') { cfg.order } else { render_qname(cfg.order, '"') }
 		q.order_by << SqlOrderItem{ expr: expr, desc: cfg.order_type == .desc }
 	}

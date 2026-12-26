@@ -375,7 +375,7 @@ fn (mut r HTMLRenderer) render_link(node &Node) {
 	if r.link_resolver != nil {
 		dest = r.link_resolver(r.link_base, dest)
 	}
-	r.sb.write_string('<a href="${html_escape(url_encode(dest))}"')
+	r.sb.write_string('<a href="${html_escape(url_encode(safe_url(dest, r.opts.renderer_opts.allow_dangerous_urls)))}"')
 	if node.title.len > 0 {
 		r.sb.write_string(' title="${html_escape(node.title)}"')
 	}
@@ -390,7 +390,7 @@ fn (mut r HTMLRenderer) render_image(node &Node) {
 	if r.link_resolver != nil {
 		dest = r.link_resolver(r.link_base, dest)
 	}
-	r.sb.write_string('<img src="${html_escape(url_encode(dest))}" alt="${html_escape(alt)}"')
+	r.sb.write_string('<img src="${html_escape(url_encode(safe_url(dest, r.opts.renderer_opts.allow_dangerous_urls)))}" alt="${html_escape(alt)}"')
 	if node.title.len > 0 {
 		r.sb.write_string(' title="${html_escape(node.title)}"')
 	}
@@ -402,7 +402,7 @@ fn (mut r HTMLRenderer) render_image(node &Node) {
 }
 
 fn (mut r HTMLRenderer) render_autolink(node &Node) {
-	r.sb.write_string('<a href="${html_escape(url_encode(node.dest))}">')
+	r.sb.write_string('<a href="${html_escape(url_encode(safe_url(node.dest, r.opts.renderer_opts.allow_dangerous_urls)))}">')
 	r.sb.write_string(html_escape(node.literal))
 	r.sb.write_string('</a>')
 }
