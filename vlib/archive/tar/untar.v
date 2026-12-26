@@ -1,5 +1,14 @@
 module tar
 
+// max_long_name_size bounds the GNU long-name (`L`) entry payload. Ustar paths
+// are at most 255 bytes; 4096 bytes leaves room for long absolute paths.
+pub const max_long_name_size = 4096
+
+// max_entry_size bounds the size field of a single tar header. It keeps the
+// remaining-size counter and callback `pending` values safe on 32-bit targets,
+// where a 12-digit octal field would otherwise truncate into a negative `int`.
+pub const max_entry_size = 1 << 30
+
 // Untar uses a reader to parse the contents of a unix tar file.
 // Reuses a fixed array of 512 bytes to parse each TAR block.
 @[heap]
@@ -11,7 +20,7 @@ mut:
 	read       Read    // last read to send/receive to/from reader implementation
 
 	state State // true when reading data blocks or long names
-	size  int   // remaining data size during state_data
+	size  u64   // remaining data size during state_data
 
 	long_path &LongPath = unsafe { nil } // not nil to hold a file long_name
 
@@ -106,7 +115,11 @@ pub fn (mut u Untar) read_single_block(block []u8) !ReadResult {
 
 fn (mut u Untar) read_header() ! {
 	u.read.long_path = unsafe { nil }
-	u.size = int(u.extract_octal(124, 12))
+	entry_size := u.extract_octal(124, 12)
+	if entry_size > max_entry_size {
+		return error('tar: entry size ${entry_size} exceeds the limit ${max_entry_size}')
+	}
+	u.size = entry_size
 	header := u.buffer[156] // pos 0x9c
 	block_header := BlockHeader.from(header) or {
 		u.long_path = unsafe { nil }
@@ -150,11 +163,14 @@ fn (mut u Untar) read_header() ! {
 			u.reader.file_block(mut u.read, u64(u.size))
 		}
 		.long_name {
+			if u.size > max_long_name_size {
+				return error('tar: GNU long name size ${u.size} exceeds the limit ${max_long_name_size}')
+			}
 			u.read.special = .long_name
 			u.reader.other_block(mut u.read, 'size:${u.size}')
 			if u.size > 0 {
 				u.state = .long_path
-				u.long_path = new_long_path(u.size)
+				u.long_path = new_long_path(int(u.size))
 			}
 		}
 		.hard_link, .sym_link, .char_dev, .block_dev, .fifo {
@@ -178,14 +194,14 @@ fn (mut u Untar) read_header() ! {
 // reader_data calls Reader.data_block for implementor to collect data parts as file content
 fn (mut u Untar) read_data() {
 	if u.size > 0 {
-		part := if u.size > 512 { 512 } else { u.size }
-		u.size -= 512
-		pending := if u.size > 0 { u.size } else { 0 }
+		part := if u.size > 512 { 512 } else { int(u.size) }
+		u.size -= u64(part)
+		pending := if u.size > 0 { int(u.size) } else { 0 }
 		// The consumer runs synchronously before the parser buffer is reused.
 		data_part := unsafe { (&u.buffer[0]).vbytes(part) }
 		u.reader.data_block(mut u.read, data_part, pending)
 	}
-	if u.size <= 0 {
+	if u.size == 0 {
 		u.long_path = unsafe { nil }
 		u.read.long_path = unsafe { nil } // real clear
 		u.state = .header
@@ -194,8 +210,8 @@ fn (mut u Untar) read_data() {
 
 fn (mut u Untar) read_long_path() {
 	if u.size > 0 {
-		part := if u.size > 512 { 512 } else { u.size }
-		u.size -= 512
+		part := if u.size > 512 { 512 } else { int(u.size) }
+		u.size -= u64(part)
 		// The consumer runs synchronously before the parser buffer is reused.
 		data_part := unsafe { (&u.buffer[0]).vbytes(part) }
 		if u.long_path != unsafe { nil } {
@@ -204,7 +220,7 @@ fn (mut u Untar) read_long_path() {
 			u.reader.other_block(mut u.read, 'data_part:${data_part.len}')
 		}
 	}
-	if u.size <= 0 {
+	if u.size == 0 {
 		u.state = .header
 	}
 }
@@ -270,24 +286,25 @@ fn (mut u Untar) extract_octal(pos int, digits int) u64 {
 @[heap]
 struct LongPath {
 mut:
-	name     []u8
-	last_pos int
+	name []u8
 }
 
-// new_long_path builds a LongPath with a fixed maximum name size
+// new_long_path builds a LongPath, growing it as data blocks arrive instead of
+// allocating the attacker-declared header size up front.
 fn new_long_path(size int) &LongPath {
+	initial := if size < 512 { size } else { 512 }
 	return &LongPath{
-		name: []u8{len: size}
+		name: []u8{cap: initial}
 	}
 }
 
-// appends copies the data to the
+// append copies a long-name data part, bounded by max_long_name_size.
 fn (mut l LongPath) append(data []u8) {
-	if l.name.len >= l.last_pos + data.len {
-		for i, d in data {
-			l.name[l.last_pos + i] = d
-		}
-		l.last_pos += data.len
+	if l.name.len + data.len > max_long_name_size {
+		return
+	}
+	for d in data {
+		l.name << d
 	}
 }
 
