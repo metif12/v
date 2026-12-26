@@ -88,6 +88,7 @@ pub fn default_pipeline(opts OptimizeOptions) []Pass {
 		passes << MemoryPass{}
 		passes << SimplifyPhi2Pass{}
 		if opts.o3 {
+			passes << VrangePass{}
 			passes << JumpThreadPass{}
 		}
 	}
@@ -354,6 +355,19 @@ fn (p JumpThreadPass) label() string {
 
 fn (p JumpThreadPass) run(mut m ssa.Module, mut _ctx PassContext) {
 	if thread_jumps(mut m) {
+		o3_refresh(mut m)
+	}
+}
+
+// VrangePass simplifies branches and comparisons using integer range bounds.
+struct VrangePass {}
+
+fn (p VrangePass) label() string {
+	return 'vrange'
+}
+
+fn (p VrangePass) run(mut m ssa.Module, mut _ctx PassContext) {
+	if vrange_simplify(mut m) {
 		o3_refresh(mut m)
 	}
 }
