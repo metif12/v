@@ -13759,6 +13759,7 @@ fn (tc &TypeChecker) fn_declaration_source_signature(node flat.Node, pos token.P
 }
 
 fn (mut tc TypeChecker) check_goto_labels() {
+	tc.check_duplicate_labels()
 	if !tc.has_goto_nodes {
 		return
 	}
@@ -13797,6 +13798,38 @@ fn (mut tc TypeChecker) check_goto_labels() {
 		if tc.a.node(flat.NodeId(index)).kind == .file {
 			tc.check_goto_boundary(flat.NodeId(index))
 		}
+	}
+}
+
+// check_duplicate_labels reports label redefinitions within one function or
+// script before code generation emits duplicate C labels.
+fn (mut tc TypeChecker) check_duplicate_labels() {
+	for index in tc.top_level_idx {
+		node := tc.a.node(flat.NodeId(index))
+		if node.kind == .fn_decl || node.kind == .file {
+			mut labels := map[string]bool{}
+			tc.check_duplicate_labels_in(flat.NodeId(index), mut labels)
+		}
+	}
+}
+
+fn (mut tc TypeChecker) check_duplicate_labels_in(id flat.NodeId, mut labels map[string]bool) {
+	node := tc.a.node(id)
+	for child_id in tc.a.children_of(node) {
+		child := tc.a.node(child_id)
+		if child.kind in [.fn_decl, .fn_literal, .lambda_expr] {
+			mut nested_labels := map[string]bool{}
+			tc.check_duplicate_labels_in(child_id, mut nested_labels)
+			continue
+		}
+		if child.kind == .label_stmt && child.value.len > 0 {
+			if labels[child.value] {
+				tc.record_error_at(.unknown_ident, 'label `${child.value}` is already defined', child_id, child.pos)
+			} else {
+				labels[child.value] = true
+			}
+		}
+		tc.check_duplicate_labels_in(child_id, mut labels)
 	}
 }
 
@@ -19885,8 +19918,22 @@ fn (mut tc TypeChecker) check_targeted_builtin_attribute_uses(node_id flat.NodeI
 			} else if piece != 'no_trace' {
 				tc.record_error_at(.assignment_mismatch, 'attribute `no_trace` does not accept arguments', node_id, pos)
 			}
+		} else if attribute_name_is(piece, 'deprecated') || attribute_name_is(piece, 'deprecated_after') {
+			attr_name := piece.all_before(':').trim_space()
+			if piece.contains(':') && !attribute_string_literal(piece.all_after(':').trim_space()) {
+				tc.record_error_at(.assignment_mismatch, '`@[${attr_name}]` message must be a string literal',
+					node_id, tc.attribute_use_pos(node, attr_name, lo, hi))
+			}
 		}
 	}
+}
+
+fn attribute_string_literal(value string) bool {
+	mut s := value
+	if s.len > 1 && s[0] in [`r`, `c`, `b`] {
+		s = s[1..]
+	}
+	return s.len >= 2 && (s[0] == `'` || s[0] == `"`) && s[s.len - 1] == s[0]
 }
 
 // check_attribute_use_pieces validates the attribute `pieces` on one

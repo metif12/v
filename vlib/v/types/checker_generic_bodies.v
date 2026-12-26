@@ -190,11 +190,32 @@ fn (mut tc TypeChecker) check_generic_fn_body_visibility(node flat.Node, fn_idx 
 				&& !tc.diagnostic_depends_on_type_params(err.node, fn_idx, dependent, params, mut
 					statements))
 			|| (err.kind == .unknown_ident
-				&& !tc.diagnostic_depends_on_type_params(err.node, fn_idx, dependent, params, mut
-					statements)) {
+				&& (!tc.diagnostic_depends_on_type_params(err.node, fn_idx, dependent, params, mut
+					statements) || generic_body_undefined_ident_is_real(err, params))) {
 			tc.errors << err
 		}
 	}
+}
+
+// generic_body_undefined_ident_is_real reports a plain undefined identifier in
+// a generic body even when the enclosing statement mentions a type parameter.
+// DSL names such as `it`, `a` and `b` and the type parameter names themselves
+// are resolved when the function is instantiated, so they stay deferred.
+fn generic_body_undefined_ident_is_real(err TypeError, params map[u32]bool) bool {
+	const prefix = 'undefined ident: `'
+	if !err.msg.starts_with(prefix) {
+		return false
+	}
+	name := err.msg[prefix.len..].all_before('`')
+	if name.len == 0 || name in ['it', 'a', 'b'] {
+		return false
+	}
+	for id, _ in params {
+		if flat.source_type_name(id) == name {
+			return false
+		}
+	}
+	return true
 }
 
 // A return inside a reflected loop or conditional may never be selected.
