@@ -7780,7 +7780,9 @@ fn (g &FlatGen) optional_result_matches_base(expr_type &types.Type, base &types.
 	} else {
 		return false
 	}
-	if g.type_names_match(inner, base) || g.type_names_match(unalias_type(inner), unalias_type(base)) {
+	if g.type_names_match(inner, base)
+		|| g.type_names_match(unalias_type(inner), unalias_type(base))
+		|| cgen_types_equal_after_alias_erasure(inner, base) {
 		return true
 	}
 	// Aliases keep their declared name (e.g. `[]NodeId`) while `resolve_type` collapses

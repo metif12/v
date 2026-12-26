@@ -186,6 +186,25 @@ fn (t &Transformer) fn_value_call_return_type(node Node) ?u32 {
 	return t.local_fn_value_return_type_from_type(callee_type_name_id)
 }
 
+// fn_value_call_arg_may_alias_local reports whether an indirect call receives an
+// owned local whose storage the callee could return as its result.
+fn (t &Transformer) fn_value_call_arg_may_alias_local(node Node, ret_type_id u32) bool {
+	if isnil(t.tc) { return false }
+	for i in 1 .. node.children_count {
+		arg := t.a.node(t.child(node, i))
+		if arg.kind != .ident || arg.value.len == 0 { continue }
+		arg_type := t.var_type(arg.value)
+		if arg_type == 0 || !t.tc.ownership_type_requires_destruction(t.tc.parse_type(arg_type)) {
+			continue
+		}
+		if arg_type == ret_type_id
+			|| t.normalize_type_alias(arg_type) == t.normalize_type_alias(ret_type_id) {
+			return true
+		}
+	}
+	return false
+}
+
 fn fn_type_return_type_text(typ_id u32) ?u32 {
 	clean_id := transform_trimmed_type_id(typ_id)
 	shape := source_type_shape(clean_id)
@@ -10347,8 +10366,16 @@ fn (mut t Transformer) make_compiler_default_borrowed_clone_value(source NodeId,
 	// Stabilize every such value so clone lowering borrows it rather than mistaking it for
 	// an owned rvalue that must be destroyed after cloning.
 	if !t.expr_can_take_address(source) {
+		// A smartcast error read lowers to a concrete error pointer. Box it back
+		// to `IError` before staging, so the clone helper receives its interface
+		// value rather than the pointer.
+		mut staged := source
+		if clean_id in [transform_identity_ierror, transform_identity_builtin_ierror]
+			&& is_pointer_type(t.node_value(source).typ) {
+			staged = t.cast_to(clean_id, source)
+		}
 		source_name := t.new_temp('borrowed_clone_source')
-		t.pending_stmts << t.make_decl_assign_typed(source_name, source, clean_id)
+		t.pending_stmts << t.make_decl_assign_typed(source_name, staged, clean_id)
 		stable_source = t.make_ident(source_name)
 	}
 	return t.make_compiler_default_clone_value(stable_source, typ_id, allow_method)
