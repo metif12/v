@@ -116,7 +116,7 @@ fn check_duplicate_routes_in_controllers[T](global_app &T, routes map[string]Rou
 		}
 		for method_name, route in routes {
 			for controller_path in paths {
-				if route.path.starts_with(controller_path) {
+				if path_has_controller_boundary(route.path, controller_path) {
 					return error('conflicting paths: method "${method_name}" with route "${route.path}" should be handled by the Controller of path "${controller_path}"')
 				}
 			}
@@ -125,13 +125,26 @@ fn check_duplicate_routes_in_controllers[T](global_app &T, routes map[string]Rou
 	return controllers_sorted
 }
 
+// path_has_controller_boundary reports whether `path` is at or under the
+// controller mount `prefix`. A match must end at the prefix or continue with
+// '/', so a controller at `/admin` cannot also capture `/administrator`.
+fn path_has_controller_boundary(path string, prefix string) bool {
+	if !path.starts_with(prefix) {
+		return false
+	}
+	if prefix.len == 0 || prefix.ends_with('/') {
+		return true
+	}
+	return path.len == prefix.len || path[prefix.len] == `/`
+}
+
 fn handle_controllers[X](controllers []&ControllerPath, ctx &Context, mut url urllib.URL, host string) ?&Context {
 	for controller in controllers {
 		// skip controller if the hosts don't match
 		if controller.host != '' && host != controller.host {
 			continue
 		}
-		if url.path.len >= controller.path.len && url.path.starts_with(controller.path) {
+		if path_has_controller_boundary(url.path, controller.path) {
 			// pass route handling to the controller
 			return controller.handler(ctx, mut url, host)
 		}

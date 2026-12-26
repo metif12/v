@@ -8,8 +8,9 @@ import os
 // LayerExtractOptions bounds OCI layer extraction.
 pub struct LayerExtractOptions {
 pub:
-	max_total_size u64 = 256 * 1024 * 1024
-	max_entries    int = 10000
+	max_total_size      u64 = 256 * 1024 * 1024
+	max_compressed_size u64 = 64 * 1024 * 1024
+	max_entries         int = 10000
 }
 
 // LayerReader applies a tar layer to a MemoryFileSystem and understands OCI
@@ -103,20 +104,82 @@ fn (mut r LayerReader) other_block(mut read tar.Read, _ string) {
 	_ = read
 }
 
+// read_bounded_blob reads a layer blob without allocating more than `limit` bytes.
+fn read_bounded_blob(path string, limit u64) ![]u8 {
+	mut f := os.open(path)!
+	defer {
+		f.close()
+	}
+	size := os.file_size(path)
+	if size >= 0 {
+		if u64(size) > limit {
+			return error('container: compressed layer blob exceeds ${limit} bytes')
+		}
+		mut data := []u8{len: int(size)}
+		mut total := 0
+		for total < data.len {
+			n := f.read(mut data[total..])!
+			if n <= 0 {
+				return error('container: short read of layer blob')
+			}
+			total += n
+		}
+		return data
+	}
+	mut data := []u8{}
+	mut chunk := []u8{len: 64 * 1024}
+	for {
+		n := f.read(mut chunk)!
+		if n <= 0 {
+			break
+		}
+		if u64(data.len + n) > limit {
+			return error('container: compressed layer blob exceeds ${limit} bytes')
+		}
+		data << chunk[..n]
+	}
+	return data
+}
+
 // extract_oci_rootfs applies every layer of an OCI image to an in-memory VFS.
 // Layers are applied in manifest order; gzip and raw tar layers are supported.
+// Compressed blobs and gzip output are bounded before extraction, and
+// max_total_size and max_entries apply cumulatively across all layers.
 pub fn extract_oci_rootfs(layout OciLayout, options LayerExtractOptions) !&fs.MemoryFileSystem {
 	mut vfs := fs.new_memory()
+	mut total_size := u64(0)
+	mut total_entries := 0
+	max_total := options.max_total_size
+	max_int_limit := u64(max_i32)
+	compressed_limit := if options.max_compressed_size < max_int_limit {
+		options.max_compressed_size
+	} else {
+		max_int_limit
+	}
 	for layer in layout.manifest.layers {
-		blob := os.read_bytes(blob_path(layout.root, layer.digest))!
+		remaining := if max_total > total_size { max_total - total_size } else { 0 }
+		if remaining == 0 {
+			return error('container: layers exceed ${max_total} bytes')
+		}
+		blob := read_bounded_blob(blob_path(layout.root, layer.digest)!, compressed_limit)!
 		blocks := if blob.len >= 2 && blob[0] == 0x1f && blob[1] == 0x8b {
-			gzip.decompress(blob)!
+			decompress_limit := if remaining < max_int_limit {
+				int(remaining)
+			} else {
+				int(max_int_limit)
+			}
+			gzip.decompress_bounded(blob, decompress_limit)!
 		} else {
+			if u64(blob.len) > remaining {
+				return error('container: layer exceeds ${max_total} bytes')
+			}
 			blob
 		}
 		mut reader := &LayerReader{
 			vfs:         vfs
-			max_size:    options.max_total_size
+			total_size:  total_size
+			entries:     total_entries
+			max_size:    max_total
 			max_entries: options.max_entries
 		}
 		mut untar := tar.new_untar(reader)
@@ -124,6 +187,8 @@ pub fn extract_oci_rootfs(layout OciLayout, options LayerExtractOptions) !&fs.Me
 		if reader.err != '' {
 			return error(reader.err)
 		}
+		total_size = reader.total_size
+		total_entries = reader.entries
 	}
 	return vfs
 }

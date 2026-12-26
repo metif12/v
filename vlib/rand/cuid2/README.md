@@ -6,6 +6,11 @@ default); `generate()` (also `cuid2()`) returns an identifier and `next() ?strin
 returns one as an option. `is_cuid(id)` validates an identifier.
 `Cuid2Param` is `@[params]`, so the fields can be passed directly.
 
+By default the generator uses `SecurePRNG`, which draws from `crypto.rand`
+(operating-system entropy), so ids are unpredictable and suitable for security
+tokens. Passing a custom non-cryptographic `prng` (for example for reproducible
+tests) forfeits that guarantee.
+
 ```v
 import rand.cuid2
 
