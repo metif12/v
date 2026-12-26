@@ -432,9 +432,9 @@ pub fn option_may_consume_value(option string) bool {
 		'-macosx-version-min', '-os', '-printfn', '-cflags', '-ldflags', '-d', '-define',
 		'-message-limit', '-meta-limit', '-thread-stack-size', '-hot-fn', '-cc', '-c++', '-std',
 		'-c-extensions', '-cxx-std', '-checker-match-exhaustive-cutoff-limit', '-o', '-output',
-		'-b', '-backend', '-es', '--es', '-compile-backend', '--compile-backend', '-backend-source', '-path',
-		'-bare-builtin-dir', '-target', '-platform', '-custom-prelude', '-raw-vsh-tmp-prefix', '-cmain',
-		'-line-info', '-memory-limit', '--memory-limit', '-orm-schema']
+		'-b', '-backend', '-es', '--es', '-compile-backend', '--compile-backend', '-backend-source',
+		'-path', '-bare-builtin-dir', '-target', '-platform', '-custom-prelude', '-raw-vsh-tmp-prefix',
+		'-cmain', '-line-info', '-memory-limit', '--memory-limit', '-orm-schema']
 }
 
 fn two_digits(value int) string {
@@ -2290,10 +2290,17 @@ pub fn comptime_optional_flag_value(p &Preferences, name string) bool {
 }
 
 // comptime_pkgconfig_value supports comptime pkgconfig value handling for pref.
+// Only plain package names are accepted, so a `$pkgconfig(...)` condition cannot
+// inject pkg-config options or file paths into the query.
 pub fn comptime_pkgconfig_value(name string) bool {
 	packages := cmdexec.split_args(name) or { return false }
 	if packages.len == 0 {
 		return false
+	}
+	for package in packages {
+		if !is_safe_pkgconfig_name(package) {
+			return false
+		}
 	}
 	// The module cache keys a source only by the answers its conditions asked for.
 	note_pkgconfig_condition(name)
@@ -2304,4 +2311,21 @@ pub fn comptime_pkgconfig_value(name string) bool {
 	args << packages
 	result := cmdexec.run('pkg-config', args)
 	return result.exit_code == 0
+}
+
+fn is_safe_pkgconfig_name(name string) bool {
+	if name.len == 0 || !pkgconfig_name_char_is_alnum(name[0]) {
+		return false
+	}
+	for ch in name {
+		if pkgconfig_name_char_is_alnum(ch) || ch == `_` || ch == `-` || ch == `.` || ch == `+` {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+fn pkgconfig_name_char_is_alnum(ch u8) bool {
+	return (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || (ch >= `0` && ch <= `9`)
 }
