@@ -41,6 +41,47 @@ fn v_windows_native_interface(path string, vroot string) bool {
 	return (v_file_sha256_hex(path) or { return false }) == expected
 }
 
+// v_parallel_c_stateless_headers are the shipped headers that `-parallel-cc` can repeat
+// in every C unit: they contain only declarations, macros and static functions, without
+// static variables or external definitions. This contract is explicit; V never opens a
+// header to infer it. Review a header for mutable storage before adding it here.
+const v_parallel_c_stateless_headers = [
+	'vlib/builtin/core_windows.h',
+	'vlib/builtin/segfault_handler_windows.h',
+	'vlib/builtin/track_heap_checks.h',
+	'vlib/crypto/rand/internal/getrandom_linux.h',
+	'vlib/net/afunix.h',
+	'vlib/net/ifaddrs_linux.h',
+	'vlib/net/ipv6_v6only.h',
+	'vlib/net/mbedtls/mbedtls_helpers.h',
+	'vlib/net/mbedtls/mbedtls_threading.h',
+	'vlib/os/fd_poll.h',
+	'vlib/time/ticks_windows_api.h',
+	'vlib/time/zoneinfo_windows.h',
+	'vlib/v/cmdexec/cmdexec_poll.h',
+	'vlib/v/driver/native_object_cache.h',
+	'vlib/v/pthread_helper.h',
+]
+
+// v_parallel_c_stateless_include reports whether the quoted `#include` argument names a
+// header of v_parallel_c_stateless_headers in this V installation.
+fn v_parallel_c_stateless_include(argument string, vroot string) bool {
+	// A Windows path can name the header with `\` as well (`D:\v\vlib\os/fd_poll.h`).
+	normalized := argument.replace('\\', '/')
+	if normalized.len < 2 || !normalized.starts_with('"') || !normalized.ends_with('"') {
+		return false
+	}
+	path := normalized[1..normalized.len - 1]
+	if !v_parallel_c_stateless_headers.any(path.ends_with('/' + it)) { return false }
+	root := vroot.replace('\\', '/').trim_right('/')
+	if v_parallel_c_stateless_headers.any(path == root + '/' + it) { return true }
+	// `@DIR` and `@VMODROOT` can spell a symlinked V directory differently from `vroot`.
+	if !os.is_abs_path(path) { return false }
+	real_path := os.real_path(path).replace('\\', '/')
+	real_root := os.real_path(vroot).replace('\\', '/').trim_right('/')
+	return v_parallel_c_stateless_headers.any(real_path == real_root + '/' + it)
+}
+
 // A TinyCC build cannot reliably diagnose date/time macros. Its interface
 // contract is limited to this audited bundled snapshot, hashed as opaque bytes.
 // Audited against the bundled snapshot, including the Termux CHAR_BIT guard (#31477).
@@ -94,7 +135,8 @@ fn v_pinned_web_native_interfaces_digests_cached(vroot string, mut digests map[s
 
 // These compiler-shipped headers declare inline helpers over system types only:
 // `pthread_helper.h` (pthread wrappers whose out-of-line copies `v.workers` links
-// from the separate `pthread_helper.o` #flag object) and `cmdexec_poll.h` (a
+// from the separate `pthread_helper.o` #flag object; with `-gc vgc` they call a
+// function of `builtin` to start a thread) and `cmdexec_poll.h` (a
 // `poll` wrapper) and the Linux getrandom wrapper used by net.websocket.
 // No cached unit owns native state through them. Like the
 // mbedTLS contract above, this one is explicit: V never opens a header to infer it.
@@ -104,7 +146,7 @@ fn v_pinned_web_native_interfaces_digests_cached(vroot string, mut digests map[s
 // its digest is updated.
 const v_compiler_native_interfaces = {
 	'vlib/crypto/rand/internal/getrandom_linux.h': '35509072de889e8606a94ba0e25f4d7663d239216c7dd46ab018a0dfacb76a46'
-	'vlib/v/pthread_helper.h':                     '9ae3ff4201f3d0f224eb6522710d09a1424456d0caa6e9e37f2a75a5a41a74ae'
+	'vlib/v/pthread_helper.h':                     '2a0137b5298db0d69d91b6d6b7b2831b37de17adb34ddd2ccb53ec747f9f0420'
 	'vlib/v/cmdexec/cmdexec_poll.h':               '84e10482377fb00a9b9e7705dea55d3797a07d2f7df459be2886b7933ab31e90'
 }
 

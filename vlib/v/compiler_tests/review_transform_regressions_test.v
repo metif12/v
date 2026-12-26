@@ -3974,6 +3974,29 @@ fn main() {
 	println("ok")
 }
 ', 'ok'},
+		TransformFixture{'discarded_multi_decl_closures', 'fn make_counter() fn () int {
+	mut n := 0
+	return fn [mut n] () int {
+		n++
+		return n
+	}
+}
+
+fn main() {
+	mut total := 0
+	for value in 0 .. 50_000 {
+		a, _ := 1, fn [value] () int {
+			return value
+		}
+		_, b := fn [value] () int {
+			return value + 1
+		}, 2
+		c, _ := 3, make_counter()
+		total += a + b + c
+	}
+	println(int_str(total))
+}
+', '300000'},
 		TransformFixture{'discarded_returned_closure_retained_alias', 'struct Holder {
 mut:
 	callback fn () int
@@ -4158,6 +4181,9 @@ fn main() {
 			'discarded_branch_fresh_closure_returns' {
 				assert fixture_code.count(discard_cleanup) == 2, fixture_code
 			}
+			'discarded_multi_decl_closures' {
+				assert fixture_code.count(discard_cleanup) == 3, fixture_code
+			}
 			'discarded_returned_closure_retained_alias' {
 				assert !fixture_code.contains(discard_cleanup), fixture_code
 			}
@@ -4174,7 +4200,7 @@ fn main() {
 				// Builtin code can heap-promote locals unrelated to the captured array.
 				assert 'read_captured_array' in functions, '${case.name}: missing capture function'
 				body := functions['read_captured_array']
-				assert !body.contains('memdup(&__esc'), body
+				assert !body.contains('memdup(&__esc') && !body.contains('memdup_noscan(&__esc'), body
 			}
 			'returned_closure_alias_pointer_capture' {
 				body := functions['make']
@@ -5606,13 +5632,13 @@ fn check_scalar_return_address_arg(c_source string) {
 	body := c_fn_body(c_source, 'i64 forward(void) {')
 	assert body.contains('main__Item item ='), body
 	assert !body.contains('main__Item* item ='), body
-	assert !body.contains('memdup(&__esc'), body
+	assert !body.contains('memdup(&__esc') && !body.contains('memdup_noscan(&__esc'), body
 }
 
 fn check_smartcast_selector_sum_return(c_source string) {
 	body := c_fn_body(c_source, 'Value selected(main__Holder* holder) {')
 	assert body.contains('return holder->value;'), body
-	assert !body.contains('memdup('), body
+	assert !body.contains('memdup'), body
 }
 
 fn check_heap_escaping_amp_reassign_source_c(c_source string) {
@@ -12266,7 +12292,7 @@ fn main() {
 	assert out == '7\n4\n1'
 }
 
-fn test_parallel_transform_defers_const_map_expansions() {
+fn test_parallel_transform_lowers_const_map_expansions() {
 	$if windows {
 		return
 	}
@@ -12338,7 +12364,7 @@ fn main() {
 	assert out == '511\ntrue\ntrue\nconditional 299\nmatch 299'
 }
 
-fn test_parallel_transform_defers_external_const_collection_clone_expansion() {
+fn test_parallel_transform_lowers_external_const_collection_clone_expansion() {
 	$if windows {
 		return
 	}

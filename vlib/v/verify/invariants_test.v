@@ -36,12 +36,12 @@ fn test_invariant_struct_and_method_obligations() ! {
 		assert program.functions == 2
 		assert program.obligations.filter(it.description.starts_with('loop invariant entry')).len == 2
 		assert program.obligations.filter(it.description.starts_with('loop invariant preservation')).len == 2
-		assert program.obligations.last().dependencies == ['Counter.read']
+		assert program.obligations.last().dependencies.len == 0
 		assert program.obligations.last().inputs.any(it.name == 'loop c.value')
 	}
 }
 
-fn test_method_resolution_across_files_and_failed_dependencies() ! {
+fn test_method_resolution_across_files() ! {
 	program := generate_sources([
 		SourceFile{
 			file:        'use.v'
@@ -57,19 +57,22 @@ fn test_method_resolution_across_files_and_failed_dependencies() ! {
 			source:      'module app
 				struct Box { x int }
 				struct Other { x int }
-				fn (b Box) get() int { return b.x }
-				fn (b Other) get() int { for {} }
+				fn (b Box) get() int { assert b.x > 0; return b.x }
+				fn (b Other) get() int { again: unsafe { goto again }
+				return 0 }
 				fn (b Box) recurse() { b.recurse() }'
 		},
 	], 64)!
-	// Calls to the skipped methods are abstract, so their callers are checked
-	// without depending on them.
-	assert program.functions == 4, program.skipped.str()
-	assert program.skipped.len == 2
-	assert program.skipped.all(it.function_name in ['app.Other.get', 'app.Box.recurse'])
-	assert program.obligations.filter(it.function_name == 'app.good').all(it.dependencies == [
-		'app.Box.get',
-	])
+	// Calls to the skipped method and to the recursive one are abstract, so their
+	// callers are checked without depending on them.
+	assert program.functions == 5, program.skipped.str()
+	assert program.skipped.len == 1
+	assert program.skipped[0].function_name == 'app.Other.get'
+	// The caller repeats the goals of the body that it expands.
+	good := program.obligations.filter(it.function_name == 'app.good')
+	assert good.len == 2
+	assert good[0].description.contains('b.x > 0')
+	assert good.all(it.dependencies.len == 0)
 	assert program.obligations.filter(it.function_name == 'app.bad').all(it.dependencies.len == 0)
 }
 
@@ -79,12 +82,9 @@ fn test_unsupported_loops_and_struct_operations() {
 		"fn f() { for true { assert true, 'invariant'; continue } }",
 		"fn f() { for false { assert 1, 'invariant' } }",
 		"fn f() { for false { assert true, 'invariant'; x := 1 }; assert x == 1 }",
-		"fn f() { for false { assert true, 'other' } }",
 		'struct Box { x int = 1 + 2 }\nfn f() { assert Box{}.x == 0 }',
 		'struct Box { x int }\nfn f() { mut b := Box{}; b.x = 2 }',
 		'struct Box { x int }\nfn f(b Box) { assert b.y == 0 }',
-		'struct Box { x int }\nfn f(b Box) { assert b == b }',
-		'struct Box { x int }\nfn (mut b Box) update(mut c Box) { assert true }',
 		'struct Box { x int }\nstruct Other { x int }\nfn f(b Box) Other { return b }',
 	] {
 		_ := generate('unsupported.v', source, 64) or { continue }
@@ -160,10 +160,10 @@ fn test_method_expansion_budget_and_partial_rollback() ! {
 		fn exact(b Box) { for _ in 0 .. 64 { assert b.get() == b.x } }
 		fn over(b Box) { for _ in 0 .. 64 { assert b.get() == b.x }; assert b.get() == b.x }
 		fn caller(b Box) { over(b) }', 64)!
-	// `caller` makes an abstract call to the skipped `over`.
-	assert program.functions == 3, program.skipped.str()
-	assert program.skipped.len == 1
-	assert program.skipped.any(it.function_name == 'over' && it.reason.contains('expansion budget'))
-	assert program.obligations.len == 64
-	assert program.obligations.all(it.function_name == 'exact')
+	// The last call in `over` has an unknown result: no calls are left to expand.
+	assert program.functions == 4, program.skipped.str()
+	assert program.skipped.len == 0
+	assert program.obligations.filter(it.function_name == 'exact').len == 64
+	assert program.obligations.filter(it.function_name == 'over').len == 65
+	assert program.obligations.last().inputs.any(it.name.starts_with('result of'))
 }

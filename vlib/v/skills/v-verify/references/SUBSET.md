@@ -56,12 +56,27 @@ the compiler check use the standard C backend, and FastC, the native backends
 and alternative modes that change semantics are outside it.
 
 String slices check that their bounds are in order and within the string, and
-read the same bytes. Array slices share their buffer and are skipped.
+read the same bytes. With known bounds, the verifier can compare all bytes of
+a slice up to 256 bytes long. The verifier can prove string equality for symbolic
+lengths by checking whether any in-bounds byte can differ. A mismatch at a checked index
+can prove that two strings differ. The verifier also follows chains of string
+equalities that include string literals. With a literal of at most 256 bytes,
+string ordering compares unsigned bytes and puts a shorter prefix first.
+Ordering contracts can also relate strings of unknown length. The verifier can
+combine bounds on different strings by comparing their literal bounds.
+A checked slice of a fixed scalar array copies the selected elements. With
+side-effect-free bounds, the verifier tracks their values even after writes to the
+original array. For a dynamic array slice stored in a local, the verifier tracks
+its length and leaves its elements unknown.
+For integer and Boolean arrays with a known upper bound of at most 16 elements,
+the verifier can check `in` and `!in` against the current elements. Use side-effect-free
+operands of matching types and built-in equality.
 
 ```v shared
 module properties
 
 pub fn check_slice(s string) {
+	assert s[..] == s
 	if s.len < 3 {
 		return
 	}
@@ -69,13 +84,86 @@ pub fn check_slice(s string) {
 	assert middle.len == 2
 	assert middle[0] == s[1]
 }
+
+pub fn check_byte(a string, b string, i int) {
+	if a.len >= 5 && b.len >= 5 && a[2] != b[2] {
+		assert a[1..5] != b[1..5]
+	}
+	if i >= 0 && i < a.len && i < b.len && a[i] != b[i] {
+		assert a != b
+	}
+}
+
+pub fn check_chain(a string, b string, c string) {
+	if a == b && b == c {
+		assert c == a
+	}
+	if a == b && b == 'abc' {
+		assert a == 'abc'
+	}
+	if a <= 'abc' && 'adc' <= b {
+		assert a < b
+	}
+}
+
+pub fn check_order(s string) {
+	if s == 'ab' {
+		assert s < 'abc'
+		assert s > 'aa'
+	}
+}
+
+pub fn ordered(a string, b string, c string) bool
+	requires
+		a < b && b <= c
+	ensures
+		result
+{
+	return a < c
+}
+
+pub fn check_membership(flags [16]bool) {
+	assert flags[15] in flags
+	mut values := [1, 2, 3]
+	values[1] = 5
+	assert 5 in values
+	assert 2 !in values
+}
+
+pub fn check_fixed_slice() {
+	mut a := [10, 20, 30, 40]!
+	mut part := a[1..3]
+	a[1] = 0
+	part[1] = 7
+	assert part[0] == 20
+	assert a[2] == 30
+	assert part[1] == 7
+}
 ```
 
 ## Bounded loops
 
-The verifier expands immutable array loops and ranges with immutable `int` bounds.
+The verifier expands loops over immutable arrays and ranges with immutable `int`
+bounds when their length is known to be small, as after `requires n <= 8`.
+When it finds inputs that exceed the expansion budget, it can check one arbitrary
+iteration, as in `matching` below. A local that the loop changes is then unknown
+after it, apart from simple bounds on counters.
 Here the first loop visits a fixed array. The second exits on its first iteration
-even when the upper bound is large.
+even when the upper bound is large. Loops over string literals and checked string
+slices visit bytes, with indices starting at zero. A loop over a mutable string
+reads its current length and bytes on each iteration. In `check_reassigned_string`,
+the loop visits `a`, then `y` and `z` from the replacement string.
+A loop over `a + b` captures the joined bytes once. Parentheses around the
+expression preserve that behavior, as shown in `check_joined_string`.
+An `if` or `match` expression selects a string once before the loop. Changing the
+condition in the body leaves the selected string unchanged.
+The same selection rule applies to arrays. The loop gets a copy of a fixed array.
+A dynamic array can share its elements with the source, so the verifier keeps the
+length but treats elements as unknown when the loop might write shared memory.
+
+When a loop iterates `a[lo..hi]` directly, index zero refers to the original `a[lo]`.
+A dynamic array slice shares its buffer, so the same rule for writes applies.
+A fixed array slice copies the selected elements before the loop.
 
 ```v shared
 module properties
@@ -91,6 +179,242 @@ pub fn check_loops(values [2]int, n int) {
 		assert i == 0
 		break
 	}
+}
+
+pub fn check_string_loops(s string) {
+	for i, c in 'ab' {
+		assert c == 'ab'[i]
+	}
+	if s.len >= 4 {
+		for i, c in s[1..4] {
+			assert c == s[i + 1]
+		}
+	}
+}
+
+pub fn check_reassigned_string() {
+	mut s := 'ab'
+	mut last := u8(0)
+	for i, c in s {
+		last = c
+		if i == 0 {
+			s = 'xyz'
+		}
+	}
+	assert last == u8(122)
+}
+
+pub fn check_joined_string() {
+	mut suffix := 'cd'
+	for i, c in ('ab' + suffix) {
+		suffix = 'xy'
+		assert c == 'abcd'[i]
+	}
+}
+
+pub fn check_selected_string(flag bool) {
+	mut take := flag
+	for i, c in if take { 'ab' } else { 'xy' } {
+		take = !take
+		if flag {
+			assert c == 'ab'[i]
+		} else {
+			assert c == 'xy'[i]
+		}
+	}
+	mut count := 0
+	for _ in match flag {
+		true { 'ab' }
+		else { '' }
+	} {
+		count++
+	}
+	assert count == if flag { 2 } else { 0 }
+}
+
+pub fn check_selected_arrays(flag bool, a []int, b []int) {
+	mut left := [1, 2]!
+	right := [3, 4]!
+	for i, x in if flag { left } else { right } {
+		left[1] = 9
+		if i == 1 {
+			assert x == if flag { 2 } else { 4 }
+		}
+	}
+	for i, x in match flag {
+		true { a }
+		else { b }
+	} {
+		if flag {
+			assert x == a[i]
+		} else {
+			assert x == b[i]
+		}
+	}
+}
+
+pub fn check_array_slice(a []int, lo int, hi int) {
+	if lo < 0 || lo > hi || hi > a.len {
+		return
+	}
+	for i, x in a[lo..hi] {
+		assert x == a[lo + i]
+	}
+	mut fixed := [1, 2, 3]!
+	for i, x in fixed[1..] {
+		fixed[2] = 9
+		assert x == i + 2
+	}
+}
+```
+
+```v shared
+module properties
+
+pub fn matching(values []int, wanted int) int {
+	mut n := 0
+	for value in values {
+		if value == wanted {
+			n++
+		}
+	}
+	assert n >= 0
+	assert n <= values.len
+	return n
+}
+```
+
+When only the first bound of a range is a literal, the loop variable has the
+type of the last bound: `i` is a `u32` below, so `i < n` needs no cast. Loops
+over other ranges, unmodeled arrays and maps, `for mut` loops and endless loops
+are checked for one arbitrary iteration, without a termination claim.
+
+```v shared
+module properties
+
+struct Item {
+mut:
+	n int
+}
+
+pub fn check_typed_range(n u32, mut items []Item) {
+	for i in 0 .. n {
+		assert i < n
+	}
+	for mut item in items {
+		item.n = 0
+	}
+}
+```
+
+A loop can do all its work in the condition. The verifier checks one arbitrary
+iteration of this loop, including the fallible call, without proving termination.
+
+```v shared
+module properties
+
+struct Reader {
+mut:
+	left int
+}
+
+fn (mut r Reader) next() !bool {
+	if r.left < 0 {
+		return error('invalid count')
+	}
+	if r.left == 0 {
+		return false
+	}
+	r.left--
+	return true
+}
+
+pub fn drain(mut r Reader) ! {
+	for r.next()! {
+	}
+}
+```
+
+`break` and `continue` can end a branch that gives a value, and `match true`
+checks its conditions in order:
+
+```v shared
+module properties
+
+pub fn check_branches(limit int) {
+	mut last := 0
+	for i in 0 .. 4 {
+		value := if i != 1 { i } else { continue }
+		last = value
+		assert i != 1
+	}
+	assert last == 3
+	kind := match true {
+		limit < 0 { -1 }
+		limit == 0 { 0 }
+		else { 1 }
+	}
+	assert kind != 1 || limit > 0
+}
+```
+
+An `if` or `match` can return several unnamed values. The verifier checks each
+expression under the condition for its branch.
+
+```v shared
+module properties
+
+pub fn divide(n u32, d u32) (u32, u32) {
+	return if d == 0 { 0, 0 } else { n / d, n % d }
+}
+
+pub fn describe(s string) (int, string) {
+	return match s {
+		'' { 0, 'empty' }
+		else { int(s[0]), 'first byte' }
+	}
+}
+```
+
+An assignment can take several values from an `if` or `match`. The verifier uses
+the branch condition for each scalar or string value.
+
+```v shared
+module properties
+
+pub fn check_pairs(a int, b int) {
+	lo, hi := if a > b { b, a } else { a, b }
+	assert lo <= hi
+	label, same := match lo == hi {
+		true { 'equal', true }
+		else { 'different', false }
+	}
+	assert (label == 'equal') == same
+}
+```
+
+A jump can name an outer loop, and runs the `defer` blocks of the blocks that it leaves:
+
+```v shared
+module properties
+
+pub fn check_labelled_jump() {
+	mut visited := 0
+	mut left := 0
+	outer: for i in 0 .. 3 {
+		defer { left++ }
+		for j in 0 .. 3 {
+			if j == 1 {
+				continue outer
+			}
+			if i == 2 {
+				break outer
+			}
+			visited++
+		}
+	}
+	assert visited == 2
+	assert left == 3
 }
 ```
 
@@ -166,7 +490,6 @@ A call to a skipped function, a `fn C.name` prototype or a builtin method of a
 string, array or scalar is abstract: the arguments are checked and the result
 is a fresh value of the declared type. Nothing is assumed about what the callee
 returns, so `has_prefix` below is checked, while its result is unconstrained.
-Calls that pass maps, references, channels or threads are still skipped.
 
 ```v shared
 module properties
@@ -232,8 +555,11 @@ computation:
 - The directly written minimum signed integer is rejected; use `~2147483647`
   on a 32-bit target or `~9223372036854775807` on a 64-bit target.
 - For untyped signed literals, base-prefixed values must be at most `2147483647`.
-- Decimal magnitudes from `2147483648` through `4294967295` are rejected
+- Decimal magnitudes from `2147483648` through `4294967295` are ambiguous
   because of compiler-dependent unsigned typing.
+- Contracts and constants reject these literals. In a function body they have
+  an unknown value, and an untyped shift that does not fit 32 bits, as
+  `1 << 40`, is a goal that always fails.
 - On a 64-bit target, literal-only `+`, `-` and `*` require operands and results
   that fit in a signed 32-bit integer.
 - On a 32-bit target, literal-only arithmetic is rejected; bind wide operands to

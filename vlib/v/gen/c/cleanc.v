@@ -88,6 +88,10 @@ pub const posix_preamble_headers = ['dirent.h', 'dlfcn.h', 'fcntl.h', 'netdb.h',
 	'sys/types.h', 'sys/utsname.h', 'sys/un.h', 'sys/uio.h', 'sys/wait.h', 'termios.h', 'unistd.h',
 	'utime.h']
 
+// wasi_optional_headers are the headers of posix_preamble_headers that WASI
+// sysroots may not have. Preview 1 has none of them, preview 2 added netdb.h.
+const wasi_optional_headers = ['netdb.h', 'sys/wait.h', 'termios.h']
+
 // apple_preamble_headers are the Apple headers the generated C always includes.
 pub const apple_preamble_headers = ['mach/mach.h', 'mach/mach_vm.h', 'CommonCrypto/CommonDigest.h',
 	'mach/mach_time.h', 'mach-o/dyld.h']
@@ -495,6 +499,16 @@ mut:
 }
 
 struct LoopControlCopyback {
+	loop_depth int
+	stmt       string
+}
+
+// LoopEarlyExitCleanup is a statement that releases a loop-owned temporary, such as
+// the snapshot of a map that the body deletes from. It runs when control leaves the
+// loop without reaching the code after it: a return, an error propagation, or a
+// labelled break/continue of an outer loop. A plain break or continue of the loop
+// itself keeps it, because the statement after the loop releases it there.
+struct LoopEarlyExitCleanup {
 	loop_depth int
 	stmt       string
 }
@@ -1092,6 +1106,10 @@ mut:
 	scope_defer_starts             []int
 	fn_defers                      []flat.NodeId
 	fn_defer_counts                map[int]string
+	defer_err_owners               map[int]string    // defer body -> owner of the `err` it uses, see note_defer_err
+	fn_defer_err_decls             map[int]bool      // `err` declarations that a `defer(fn)` uses
+	renamed_err_by_owner           map[string]string // exact scope binding owner -> C name of an `err` that would hide a deferred one
+	or_err_owners                  map[string]bool   // the renamed `err` bindings that belong to `or` blocks
 	defer_capture_names            []string
 	defer_capture_types            map[string]types.Type
 	uses_recover                   bool // the program calls `recover()`, so every `defer` links a panic frame
@@ -1309,6 +1327,7 @@ mut:
 	cur_fn_name                   string
 	cur_fn_source_file            string
 	cur_fn_is_specialized         bool
+	cur_fn_is_naked               bool // the C declarator has the naked attribute
 	cur_fn_assert_continues       bool
 	cur_fn_manualfree             bool
 	current_decl_is_mut           bool
@@ -1347,6 +1366,7 @@ mut:
 	loop_defer_starts               []int
 	loop_label_defer_starts         map[string]int
 	loop_control_copybacks          []LoopControlCopyback
+	loop_early_exit_cleanups        []LoopEarlyExitCleanup
 	map_loop_copyback_guards        []MapLoopCopybackGuard
 	emitted_loop_break_labels       map[string]bool
 	goto_label_c_names              map[string]string
@@ -2191,6 +2211,10 @@ pub fn FlatGen.new() FlatGen {
 		local_pointer_alias_mut_param:      map[string]bool{}
 		local_raw_type_by_owner:            flat.TypeTextBindings{}
 		local_indirect_value_by_owner:      map[string]types.Type{}
+		defer_err_owners:                   map[int]string{}
+		fn_defer_err_decls:                 map[int]bool{}
+		renamed_err_by_owner:               map[string]string{}
+		or_err_owners:                      map[string]bool{}
 		local_implicit_deref_by_owner:      map[string]bool{}
 		local_shared_storage_by_owner:      map[string]bool{}
 		local_fn_value_c_name_by_owner:     map[string]string{}
@@ -2285,6 +2309,7 @@ pub fn FlatGen.new() FlatGen {
 		loop_defer_starts:                  []int{}
 		loop_label_defer_starts:            map[string]int{}
 		loop_control_copybacks:             []LoopControlCopyback{}
+		loop_early_exit_cleanups:           []LoopEarlyExitCleanup{}
 		map_loop_copyback_guards:           []MapLoopCopybackGuard{}
 		goto_label_lock_scopes:             map[string][]int{}
 		ownership_seen_return_sources:      map[string]bool{}
@@ -4582,6 +4607,7 @@ pub fn (mut g FlatGen) gen_with_used_options(a &flat.FlatAst, used_fns map[strin
 	g.loop_defer_starts = []int{}
 	g.loop_label_defer_starts.clear()
 	g.loop_control_copybacks = []LoopControlCopyback{}
+	g.loop_early_exit_cleanups = []LoopEarlyExitCleanup{}
 	g.map_loop_copyback_guards = []MapLoopCopybackGuard{}
 	g.goto_label_c_names.clear()
 	g.goto_label_count = 0
@@ -5763,6 +5789,16 @@ fn (mut g FlatGen) gen_vinit() {
 	}
 	g.writeln('}')
 	g.writeln('')
+	// Live images share the host runtime. Initialize their own closure sizes
+	// and state without re-running process or application startup on reload.
+	if 'sharedlive' in g.compile_defines && g.needs_closure_runtime_state() {
+		g.writeln('${g.exported_symbol_attribute()}void v_live_init_shared_lib(void) {')
+		mut closure_consts := []bool{len: g.const_runtime_inits.len}
+		mut closure_globals := []bool{len: g.runtime_inits.len}
+		g.emit_runtime_inits_for_module(g.tc.closure_runtime_name('closure'), mut closure_consts,
+			mut closure_globals)
+		g.writeln('}')
+	}
 	if '_vinit' in g.print_fn_names {
 		println(g.sb.after(fn_start_pos))
 	}
@@ -7613,6 +7649,9 @@ fn (g &FlatGen) core_native_source_header_is_redeclared(root string, source stri
 		// `headerless_crypto_getrandom_helper` replaces getrandom_linux.h, and the
 		// headerless preamble owns SYS_getrandom, errno and getentropy's types.
 		'crypto/rand/internal/rand_darwin.c.v' { return include_arg == '<sys/random.h>' }
+		'crypto/rand/internal/rand_dragonfly.c.v', 'crypto/rand/internal/rand_ios.c.v' {
+			return include_arg == '<stdlib.h>'
+		}
 		'crypto/rand/internal/rand_linux.c.v', 'crypto/rand/internal/rand_android.c.v' {
 			return include_arg in ['<errno.h>', '<sys/random.h>', '<sys/syscall.h>', '<unistd.h>']
 				|| normalized_c_include_arg_path(include_arg) == root + '/vlib/crypto/rand/internal/getrandom_linux.h'
@@ -18117,8 +18156,10 @@ fn (g &FlatGen) const_ident_c_name(name string) string {
 	} else {
 		'${mod}.${name}'
 	}
-	if qualified in g.tc.fn_ret_types {
+	if qualified in g.tc.fn_ret_types || (g.tc.autofree_mode && qualified.starts_with('main.')
+		&& qualified.all_after('main.') in g.tc.fn_ret_types) {
 		// V distinguishes value and call lookup; C needs distinct storage symbols.
+		// In -autofree mode main's functions can be keyed by their bare name.
 		return '_const_${g.cname(qualified)}'
 	}
 	if name.contains('.') {
@@ -18172,6 +18213,13 @@ fn (mut g FlatGen) fixed_array_len_raw(raw_len string, fallback int) string {
 	if v := g.tc.const_int_value(raw_len, []string{}) {
 		return v.str()
 	}
+	// A type spelling inside sizeof is V syntax, not C: translate it before the
+	// digit-leading shortcut below hands the raw text to the C compiler.
+	if raw_len.contains('sizeof') {
+		if expr := g.fixed_array_len_c_expr(raw_len) {
+			return expr
+		}
+	}
 	clean_len := raw_len.replace('_', '')
 	if clean_len.len > 0 && clean_len[0] >= `0` && clean_len[0] <= `9` {
 		return clean_len
@@ -18200,6 +18248,17 @@ fn (mut g FlatGen) fixed_array_len_c_expr(raw_len string) ?string {
 	mut i := 0
 	for i < clean.len {
 		ch := clean[i]
+		// Keep separators out of C numeric literals without removing underscores
+		// from constant and type names in the same expression.
+		if ch >= `0` && ch <= `9` {
+			for i < clean.len && fixed_array_len_ident_char(clean[i]) {
+				if clean[i] != `_` {
+					out.write_u8(clean[i])
+				}
+				i++
+			}
+			continue
+		}
 		if fixed_array_len_ident_start(ch) {
 			start := i
 			i++
@@ -19695,6 +19754,12 @@ fn (mut g FlatGen) gen_operator_expr(id flat.NodeId, node &flat.Node) {
 					g.gen_expr(child_id)
 				}
 				g.write(')')
+			} else if node.op in [.inc, .dec] && child.kind == .prefix && child.op == .mul {
+				// An interface field selector is lowered to a dereferenced
+				// conditional lvalue; parenthesize it before the postfix operator.
+				g.write('(')
+				g.gen_expr(child_id)
+				g.write(')')
 			} else {
 				g.gen_expr(child_id)
 			}
@@ -20160,6 +20225,23 @@ fn (mut g FlatGen) gen_access_expr(id flat.NodeId, node &flat.Node) {
 					g.write('.')
 				}
 				g.write(g.cname(embedded.name))
+			} else if embedded_path := g.promoted_embedded_struct_path_for_selector(base_type0,
+				node.value) {
+				needs_paren := base.kind !in [.ident, .selector]
+				if needs_paren {
+					g.write('(')
+				}
+				g.gen_expr(base_id)
+				if needs_paren {
+					g.write(')')
+				}
+				mut is_ptr := node.op == .arrow || base_type0 is types.Pointer
+				for embedded in embedded_path {
+					op := if is_ptr { '->' } else { '.' }
+					g.write('${op}${g.cname(embedded.name)}')
+					is_ptr = embedded.typ is types.Pointer
+						|| unalias_type(embedded.typ) is types.Pointer
+				}
 			} else {
 				needs_paren := base.kind !in [.ident, .selector]
 				if needs_paren {
@@ -20325,8 +20407,16 @@ fn (mut g FlatGen) gen_access_expr(id flat.NodeId, node &flat.Node) {
 						// reinterpreted and its `len` is not a real bound, so only
 						// genuine array values are forced through the checked path.
 						force_check := g.checked_unsafe && !is_ptr
+						// `-d no_bounds_checking` already removes the check from `array_get`,
+						// so the element is read through the typed data pointer, as the scalar
+						// store fast path does. Race instrumentation and `-checked-unsafe`
+						// still need the helper, and the direct access is only equivalent when
+						// the element C type matches the array's stored element type.
+						unchecked_direct := 'no_bounds_checking' in g.compile_defines
+							&& !g.checked_unsafe && !g.race && !g.vrace
+							&& g.value_c_type(index_type) == g.value_c_type(arr_type.elem_type)
 						skip_bounds_check := !force_check
-							&& (g.direct_array_access || g.unsafe_depth > 0)
+							&& (g.direct_array_access || g.unsafe_depth > 0 || unchecked_direct)
 						// Honor forced checks on generated loop accesses even in unsafe blocks.
 						direct := if node.is_in_range_index() {
 							!g.force_bounds_checking && !g.checked_unsafe
@@ -21776,6 +21866,10 @@ fn char_escape_codepoint(s string) ?int {
 	if s.len == 2 && s[1] in [`\``, `$`, `@`, `{`, `}`] {
 		return int(s[1])
 	}
+	// C character constants above 127 can sign-extend on signed-char targets.
+	if s.len > 2 && s[1] >= `0` && s[1] <= `7` {
+		return c_char_literal_byte_value(s)
+	}
 	if s.starts_with('\\x') && s.len > 2 {
 		return parse_hex_codepoint(s[2..])
 	}
@@ -22437,6 +22531,14 @@ fn (mut g FlatGen) system_libc_headers() {
 	g.tinyc_glibc_native_attributes()
 	for header in ['assert.h', 'ctype.h', 'errno.h', 'float.h', 'inttypes.h', 'limits.h', 'math.h',
 		'setjmp.h', 'signal.h', 'stdbool.h', 'stddef.h', 'stdint.h', 'time.h'] {
+		if header == 'setjmp.h' {
+			// wasi-libc rejects the header without wasm exception handling. The code
+			// that jumps, `recover()` and the test harness, includes it by itself.
+			g.writeln('#if !defined(__wasi__) || defined(__wasm_exception_handling__)')
+			g.writeln('#include <setjmp.h>')
+			g.writeln('#endif')
+			continue
+		}
 		g.writeln('#include <${header}>')
 	}
 	// Minimal cross sysroots may omit wchar.h. V3 does not require its declarations,
@@ -22489,11 +22591,19 @@ fn (mut g FlatGen) system_libc_headers() {
 	g.writeln('#endif')
 	g.writeln('#else')
 	for header in posix_preamble_headers {
+		if header in wasi_optional_headers {
+			g.writeln('#if !defined(__wasi__)')
+			g.writeln('#include <${header}>')
+			g.writeln('#elif __has_include(<${header}>)')
+			g.writeln('#include <${header}>')
+			g.writeln('#endif')
+			continue
+		}
 		g.writeln('#include <${header}>')
 	}
-	// The header is unavailable on iOS, Solaris, and Emscripten.
+	// The header is unavailable on iOS, Solaris, Emscripten, and WASI.
 	if g.target.os != 'ios' {
-		g.writeln('#if !defined(__sun) && !defined(__EMSCRIPTEN__)')
+		g.writeln('#if !defined(__sun) && !defined(__EMSCRIPTEN__) && !defined(__wasi__)')
 		g.writeln('#include <sys/ptrace.h>')
 		g.writeln('#endif')
 	}
@@ -22505,6 +22615,11 @@ fn (mut g FlatGen) system_libc_headers() {
 	g.writeln('#endif')
 	g.writeln('#ifdef __APPLE__')
 	for header in apple_preamble_headers {
+		if header == 'mach/mach_vm.h' && g.target.os == 'ios' {
+			// The iOS SDK rejects <mach/mach_vm.h>; <mach/mach.h> is available and
+			// declares what the generated program may call there.
+			continue
+		}
 		g.writeln('#include <${header}>')
 	}
 	g.writeln('#endif')
@@ -22674,7 +22789,7 @@ fn (mut g FlatGen) system_libc_preamble() {
 	g.writeln('\tcontext->start = start; context->arg = arg; context->result = NULL;')
 	g.writeln('\tresult.context = context;')
 	g.writeln('\tresult.handle = ${g.windows_spawn_create_fn()}(NULL, __v_thread_stack_size, __v_windows_thread_start, context, 0, NULL);')
-	g.writeln('\tif (!result.handle) { DWORD error = GetLastError(); free(context); if (cleanup) cleanup(arg); fprintf(stderr, "V thread creation failed: %lu\\n", (unsigned long)error); abort(); }')
+	g.writeln('\tif (!result.handle) { DWORD error = GetLastError(); __v_thread_free(context); if (cleanup) cleanup(arg); fprintf(stderr, "V thread creation failed: %lu\\n", (unsigned long)error); abort(); }')
 	g.writeln('\treturn result;')
 	g.writeln('}')
 	g.writeln('static void* __v_thread_join(__v_thread thread) {')
@@ -22709,20 +22824,32 @@ fn (mut g FlatGen) system_libc_preamble() {
 	g.writeln('#endif')
 }
 
-// windows_spawn_create_fn names the call that creates a Windows spawn thread. Under Boehm
+// windows_spawn_create_fn names the call that creates a Windows spawn thread. Under vgc it is
+// vgc's own function, which registers the thread before it starts to run. Under Boehm
 // it is GC_CreateThread, which registers the thread with the collector; a thread from plain
 // CreateThread is unknown to it and aborts the next collection. This unit does not include
 // gc.h, so gc.h's own CreateThread redirect never applies here.
 fn (g &FlatGen) windows_spawn_create_fn() string {
-	if 'gcboehm' in g.compile_defines && g.target.os == 'windows' {
-		return 'GC_CreateThread'
+	if g.target.os == 'windows' {
+		if 'gcboehm' in g.compile_defines {
+			return 'GC_CreateThread'
+		}
+		if g.uses_vgc_threads() {
+			// The macro that thread_allocation_helpers defines.
+			return '__v_vgc_create_thread'
+		}
 	}
 	return 'CreateThread'
 }
 
+// uses_vgc_threads reports whether vgc's functions that start threads are part of the program.
+fn (g &FlatGen) uses_vgc_threads() bool {
+	return 'vgc' in g.compile_defines && g.has_builtins && !g.no_builtin
+}
+
 // thread_allocation_helpers emits allocator helpers for spawn argument/result
-// wrappers. Under Boehm these wrappers must be scanned GC roots until the worker
-// is joined; libc malloc memory is invisible to the collector.
+// wrappers. Under Boehm and vgc these wrappers must be scanned GC roots until the
+// worker is joined; libc malloc memory is invisible to the collector.
 fn (mut g FlatGen) thread_allocation_helpers() {
 	// portable_native_runtime_helpers embeds the boehm helpers as `static` definitions in
 	// object-file and cross C output. Declare them here with that linkage, before the first
@@ -22761,9 +22888,28 @@ fn (mut g FlatGen) thread_allocation_helpers() {
 		g.writeln('#define dlopen v_gc_dlopen')
 		g.inlined_c_active_macros['dlopen'] = true
 	}
+	if g.uses_vgc_threads() {
+		// Defined in vlib/builtin/vgc_d_vgc.c.v. They take pointers for the sizes and flags,
+		// because this can come before every typedef of V and of windows.h. The names of the
+		// Windows macro's parameters are the ones of CreateThread.
+		g.writeln('void* vgc_root_alloc(void* size);')
+		g.writeln('void vgc_root_free(void* ptr);')
+		if g.target.os == 'windows' {
+			g.writeln('void* vgc_create_thread(void* security, void* stack_size, void* start, void* arg, void* flags, void* id);')
+			g.writeln('#define __v_vgc_create_thread(security, stack_size, start, arg, flags, id) ((HANDLE)vgc_create_thread((void*)(security), (void*)(size_t)(stack_size), (void*)(start), (void*)(arg), (void*)(size_t)(flags), (void*)(id)))')
+		} else {
+			g.writeln('int vgc_pthread_create(void* thread, void* attr, void* start, void* arg);')
+			g.writeln('#define pthread_create vgc_pthread_create')
+			g.inlined_c_active_macros['pthread_create'] = true
+		}
+	}
 	g.writeln('static void* __v_thread_alloc(size_t size) {')
 	g.writeln('#if defined(_VGCBOEHM) || defined(CUSTOM_DEFINE_gcboehm)')
 	g.writeln('\tvoid* p = v_gc_malloc_uncollectable(size);')
+	if g.uses_vgc_threads() {
+		g.writeln('#elif defined(CUSTOM_DEFINE_vgc)')
+		g.writeln('\tvoid* p = vgc_root_alloc((void*)size);')
+	}
 	g.writeln('#else')
 	g.writeln('\tvoid* p = malloc(size);')
 	g.writeln('#endif')
@@ -22773,6 +22919,10 @@ fn (mut g FlatGen) thread_allocation_helpers() {
 	g.writeln('static void __v_thread_free(void* ptr) {')
 	g.writeln('#if defined(_VGCBOEHM) || defined(CUSTOM_DEFINE_gcboehm)')
 	g.writeln('\tv_gc_free(ptr);')
+	if g.uses_vgc_threads() {
+		g.writeln('#elif defined(CUSTOM_DEFINE_vgc)')
+		g.writeln('\tvgc_root_free(ptr);')
+	}
 	g.writeln('#else')
 	g.writeln('\tfree(ptr);')
 	g.writeln('#endif')
@@ -23542,7 +23692,7 @@ fn (mut g FlatGen) headerless_thread_runtime() {
 	g.writeln('\tcontext->start = start; context->arg = arg; context->result = NULL;')
 	g.writeln('\tresult.context = context;')
 	g.writeln('\tresult.handle = ${g.windows_spawn_create_fn()}(NULL, __v_thread_stack_size, __v_windows_thread_start, context, 0, NULL);')
-	g.writeln('\tif (!result.handle) { DWORD error = GetLastError(); free(context); if (cleanup) cleanup(arg); fprintf(stderr, "V thread creation failed: %lu\\n", (unsigned long)error); abort(); }')
+	g.writeln('\tif (!result.handle) { DWORD error = GetLastError(); __v_thread_free(context); if (cleanup) cleanup(arg); fprintf(stderr, "V thread creation failed: %lu\\n", (unsigned long)error); abort(); }')
 	g.writeln('\treturn result;')
 	g.writeln('}')
 	g.writeln('static void* __v_thread_join(__v_thread thread) {')
@@ -24258,6 +24408,10 @@ fn (mut g FlatGen) headerless_linux_syscall_constants() {
 	g.writeln('#define SYS_getrandom 278')
 	g.writeln('#elif defined(__mips64) && defined(__LP64__)')
 	g.writeln('#define SYS_getrandom 5313')
+	g.writeln('#elif defined(__s390x__)')
+	g.writeln('#define SYS_getrandom 349')
+	g.writeln('#elif defined(__powerpc__)')
+	g.writeln('#define SYS_getrandom 359')
 	g.writeln('#else')
 	g.writeln('#define SYS_getrandom 278')
 	g.writeln('#endif')
@@ -25549,6 +25703,13 @@ fn (mut g FlatGen) libc_compat_decls() {
 		g.writeln('static inline u32 v_runtime_gettid(void) {')
 		g.writeln('\treturn (u32)syscall(SYS_gettid);')
 		g.writeln('}')
+		g.writeln('#elif defined(__wasi__)')
+		// WASI has no thread ids. The address of a thread-local is one: it stays
+		// the same for a thread, and no two running threads share it.
+		g.writeln('static inline u32 v_runtime_gettid(void) {')
+		g.writeln('\tstatic _Thread_local char id;')
+		g.writeln('\treturn (u32)(uintptr_t)&id;')
+		g.writeln('}')
 		g.writeln('#endif')
 		g.writeln('')
 	}
@@ -25819,15 +25980,12 @@ fn (g &FlatGen) uses_msvcrt_float_printf() bool {
 		&& (g.ccompiler == 'tinyc' || g.ccompiler.to_lower().contains('tcc'))
 }
 
-// float_exact_snprintf_helpers replace the C library's finite `%.*e`/`%.*g` where it is
-// not correctly rounded, so that e and g interpolation print the same text as with glibc:
-// the exact decimal value of the double, rounded half to even. Like strconv's
-// exact_float_decimal_digits, they multiply the binary significand by powers of two or
-// five in base-1e9 limbs; every finite double has at most 767 significant digits.
-const float_exact_snprintf_helpers = '
-static int v_f64_exact_digits(double x, char* digits, int* exponent) {
-	union { double f; u64 u; } bits;
-	bits.f = x;
+// float_exact_digits_helper produces the exact decimal significand and exponent. Like
+// strconv's exact_float_decimal_digits, it multiplies the binary significand by powers
+// of two or five in base-1e9 limbs; every finite double has at most 767 significant digits.
+const float_exact_digits_helper = '
+static inline int v_f64_exact_digits(double x, char* digits, int* exponent) {
+	union { double f; u64 u; } bits = {x};
 	int biased = (int)((bits.u >> 52) & 0x7ff);
 	u64 mantissa = bits.u & 0x000fffffffffffffULL;
 	int binary = -1074;
@@ -25863,6 +26021,11 @@ static int v_f64_exact_digits(double x, char* digits, int* exponent) {
 	*exponent = n - 1 + (binary < 0 ? binary : 0);
 	return n;
 }
+'
+
+// float_exact_snprintf_helpers replace the C library's finite `%.*e`/`%.*g` where it is
+// not correctly rounded, using the exact decimal value rounded half to even.
+const float_exact_snprintf_helpers = '
 static inline void v_f64_exact_put(char* out, size_t size, int* len, char c) {
 	if ((size_t)*len + 1 < size) out[*len] = c;
 	++*len;
@@ -26122,6 +26285,7 @@ fn (mut g FlatGen) builtin_abi_decls() {
 		g.writeln('static inline string v_chan_str(chan ch, string elem) { if (ch == NULL) return string__plus(string__plus(v_c_lit("chan ", 5), elem), v_c_lit("(nil)", 5)); string out = string__plus(string__plus(v_c_lit("chan ", 5), elem), v_c_lit("{\\n    cap: ", 11)); out = string__plus(out, int__str(ch->cap)); out = string__plus(out, ch->closed != 0 ? v_c_lit(", closed: true\\n}", 16) : v_c_lit(", closed: false\\n}", 17)); return out; }')
 	}
 	if g.target.os != 'vinix' {
+		g.write(float_exact_digits_helper)
 		if g.can_use_fixed_float_buffer() {
 			g.writeln('static inline string v_f64_fixed_buf(double x, int precision, u8* out);')
 		}
@@ -26134,12 +26298,9 @@ fn (mut g FlatGen) builtin_abi_decls() {
 		if g.can_use_fixed_float_buffer() {
 			g.writeln('\tif (precision <= 126) { u8 buf[438]; string s = v_f64_fixed_buf(x, precision, buf); u8* out = malloc_noscan(s.len + 1); memcpy(out, s.str, (size_t)s.len + 1); return (string){.str = out, .len = s.len, .is_lit = 0}; }')
 		}
-		g.writeln('\tint clamped_precision = precision > 35 ? 35 : precision;')
-		g.writeln('\tdouble rounder = 0.5 * pow(10.0, -clamped_precision);')
-		// Round only when the shortest digits go past the precision; see fixed_float_buffer_helper.
+		// Keep shortest digits when they fit, otherwise round the exact value.
 		g.writeln('\tstring decimal = f64__str(fabs(x));')
-		g.writeln('\tif (v_float_fraction_digits(decimal) > precision) decimal = f64__str(fabs(x) + rounder);')
-		g.writeln('\tu8 digits[32];')
+		g.writeln('\tu8 digits[800];')
 		g.writeln('\tint digit_count = 0;')
 		g.writeln('\tint decimal_pos = -1;')
 		g.writeln('\tint exponent = 0;')
@@ -26164,6 +26325,23 @@ fn (mut g FlatGen) builtin_abi_decls() {
 		g.writeln('\t}')
 		g.writeln('\tif (decimal_pos < 0) decimal_pos = digit_count;')
 		g.writeln('\tdecimal_pos += exponent_sign * exponent;')
+		g.writeln('\tif (v_float_fraction_digits(decimal) > precision) {')
+		g.writeln('\t\tdigit_count = v_f64_exact_digits(x, (char*)digits, &exponent); decimal_pos = exponent + 1;')
+		g.writeln('\t\tint keep = decimal_pos + precision;')
+		g.writeln('\t\tif (keep < digit_count) {')
+		g.writeln("\t\t\tint round_up = keep >= 0 && digits[keep] >= '5';")
+		g.writeln('\t\t\tif (keep <= 0) {')
+		g.writeln("\t\t\t\tdigits[0] = round_up ? '1' : '0'; digit_count = 1; decimal_pos = round_up ? 1 - precision : 1;")
+		g.writeln('\t\t\t} else {')
+		g.writeln('\t\t\t\tdigit_count = keep;')
+		g.writeln('\t\t\t\tif (round_up) {')
+		g.writeln('\t\t\t\t\tint i = keep - 1;')
+		g.writeln("\t\t\t\t\twhile (i >= 0 && digits[i] == '9') digits[i--] = '0';")
+		g.writeln("\t\t\t\t\tif (i >= 0) ++digits[i]; else { digits[0] = '1'; ++decimal_pos; }")
+		g.writeln('\t\t\t\t}')
+		g.writeln('\t\t\t}')
+		g.writeln('\t\t}')
+		g.writeln('\t}')
 		g.writeln('\tint whole_digits = decimal_pos > 0 ? decimal_pos : 1;')
 		g.writeln('\tint negative = signbit(x) != 0;')
 		g.writeln('\tint out_len = negative + whole_digits + (precision > 0 ? precision + 1 : 0);')

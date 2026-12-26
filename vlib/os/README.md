@@ -197,6 +197,12 @@ directories on Windows, and leave the attributes as they were when the removal f
 `os.rmdir_all()` continues after deletion errors and
 returns the first failure's message and code.
 
+A plain Windows path cannot reach an item whose name ends in a dot or a space, or is that of
+a device such as `NUL`. `os.windows_extended_path()`, which exists only on Windows, gives a
+path the `\\?\` form, through which such items below it are reached, except that a share may
+refuse the names of devices. Not every path gets that form: check that the result starts with
+`\\?\` before you pass it to `os.rmdir_all()` to remove a folder that can hold such names.
+
 `os.walk()` reports files only, and `os.walk_with_context()` reports directories
 too but cannot skip them, so neither lets you say "do not descend into this one",
 and a large tree has to be read in full. `os.walk_dir()` reports every entry,
@@ -272,6 +278,14 @@ through `os.start_new_command` or `os.Command.start` is also deprecated; use
 `os.start_new_command_args(args)` instead. It returns a `CommandArgs` stream with
 `read_line()`, `eof`, `close()`, and `exit_code`. `read_line()` waits for a complete
 line or the end of the output pipe, including when the child pauses between writes.
+
+With the C backend and `-ownership`, `os.new_owned_process(program)` creates a synchronous
+descriptor that takes ownership of the executable name. Use `set_args(args)` to transfer
+literal arguments before calling `wait()`. The first wait runs the child and returns its
+exit code. Further waits return the same code. The descriptor releases its resources at
+scope exit, including when the child was never started. The path returned by `filename()`
+borrows from the descriptor.
+
 For more control, use `os.new_process(program)` and `process.set_args(args)`.
 These arguments are literal on Windows too: `%PATH%` stays `%PATH%`, and quotes
 and trailing backslashes are preserved. Expand environment variables explicitly

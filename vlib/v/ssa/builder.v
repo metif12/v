@@ -154,6 +154,7 @@ mut:
 	c_fn_ids                 map[string]int
 	c_fn_types               map[string]TypeID
 	label_blocks             map[string]BlockID
+	defer_result_value       ValueID
 	defer_body_ids           []flat.NodeId
 	defer_active_slots       map[flat.NodeId]ValueID
 	defer_body_enabled       map[flat.NodeId]bool
@@ -490,6 +491,7 @@ pub fn build_with_options(a_ &flat.FlatAst, used_fns map[string]bool, tc &types.
 	if b.m.target.ptr_size == 8 {
 		b.build_native_test_main(opts.test_files, opts.test_run_only)
 		b.build_native_initialization()
+		b.emit_call_target_registration()
 	}
 	// A freestanding program links no libc, so there is no pthread TLS to lower
 	// thread-local variables onto; its single-threaded runtime uses globals.
@@ -551,6 +553,14 @@ fn (mut b Builder) register_types() {
 			continue
 		}
 		if node.kind == .struct_decl {
+			// Linux AMD64 passes pthread_t in a single integer register. The
+			// empty typedef declaration in v.workers is an opaque handle.
+			if node.value_text() == 'C.pthread_t' && b.m.target.is_linux()
+				&& b.m.target.is_amd64() && b.m.target.ptr_size == 8 {
+				typ_id := b.struct_type_id_for_decl(node.source_value_id(), cur_module)
+				b.m.type_store.types[typ_id] = b.m.type_store.types[b.u64_type]
+				continue
+			}
 			mut is_packed := 'packed' in node.typ_text().split(',')
 			if node_idx + 1 < b.a.nodes.len {
 				attr := b.a.nodes[node_idx + 1]
@@ -840,6 +850,10 @@ fn native_c_struct_abi(struct_name string, target TargetData) ?NativeCStructAbi 
 }
 
 fn native_c_struct_field_type(struct_name string, field_name string) ?u32 {
+	// These POSIX fields use the platform word size, unlike a C int.
+	if struct_name == 'C.timespec' && field_name in ['tv_sec', 'tv_nsec'] {
+		return flat.source_type_isize
+	}
 	if struct_name == 'C.tm' && field_name == 'tm_gmtoff' {
 		return flat.source_type_i64
 	}
@@ -1379,7 +1393,7 @@ fn (b &Builder) interface_dispatch_id(interface_type TypeID, source_type_id u32)
 	return b.interface_concrete_type_id(source_type_id)
 }
 
-fn (mut b Builder) interface_init_concrete_type(node flat.Node, interface_type TypeID, preserve_function_tag bool) ?int {
+fn (mut b Builder) interface_init_concrete_type(node flat.Node, interface_type TypeID, preserve_explicit_tag bool) ?int {
 	for index in 0 .. node.children_count {
 		field := b.a.child_node(&node, index)
 		if field.value != '_object' || field.children_count == 0 {
@@ -1387,9 +1401,10 @@ fn (mut b Builder) interface_init_concrete_type(node flat.Node, interface_type T
 		}
 		object_expr_id := b.a.child(field, 0)
 		if name_id := b.interface_object_concrete_type_name(object_expr_id) {
-			// Function boxes already carry the transformer's canonical dispatch tag.
-			// The object cast may use a different spelling of the function signature.
-			if preserve_function_tag && b.is_function_type_name(name_id) {
+			// Map specializations share one SSA header and function signatures
+			// can have different spellings. Keep the transformer's dispatch tag.
+			if preserve_explicit_tag && (flat.source_type_shape(name_id).has(.map_type)
+				|| b.is_function_type_name(name_id)) {
 				return none
 			}
 			return b.interface_dispatch_id(interface_type, name_id)
@@ -2557,6 +2572,8 @@ fn (mut b Builder) register_functions() {
 	b.bind_export_fn_shadows()
 	if b.native_prealloc {
 		b.register_native_arena()
+	} else if b.checked_unsafe {
+		b.install_checked_allocator()
 	}
 	if b.m.target.ptr_size == 8 {
 		b.register_basic_format_stubs()
@@ -2597,13 +2614,22 @@ fn (mut b Builder) register_functions() {
 		b.register_at_exit_runtime()
 	}
 	b.register_embed_file_interface_stubs()
+	// Linked runtime objects already define these helpers. Emitting the SSA
+	// fallbacks too would give each symbol two definitions.
 	b.register_pthread_compat_stubs()
+	if !b.use_native_c_sources {
+		b.register_modulecache_stubs()
+		if b.m.target.ptr_size == 8 {
+			b.register_native_worker_helpers()
+			b.register_native_telemetry_helpers()
+		}
+	}
+	b.register_rwlockattr_stub()
 	b.register_prealloc_allocator_stubs()
 	b.register_prealloc_atomic_stubs()
 	b.register_atomic_builtin_stubs()
 	b.register_process_capture_helpers()
 	b.register_file_check_stubs()
-	b.register_modulecache_stubs()
 	b.register_fd_macro_stubs()
 	b.register_signal_macro_stubs()
 	b.register_os_stat_stubs()
@@ -2615,7 +2641,6 @@ fn (mut b Builder) register_functions() {
 	if b.m.target.ptr_size == 8 { b.register_native_allocation_helpers() }
 	if b.m.target.ptr_size == 8 { b.register_native_header_helpers() }
 	if b.m.target.ptr_size == 8 { b.register_native_signal_helpers() }
-	if b.m.target.ptr_size == 8 { b.register_native_worker_helpers() }
 	// The source-fn registration above registered every `@[export]` body;
 	// now rebind the libc extern names it shadows.
 	b.bind_export_fn_shadows()
@@ -3040,7 +3065,11 @@ fn (mut b Builder) collect_export_fn_shadows() {
 			continue
 		}
 		for raw in attr.generic_params() {
-			if b.m.target.arch == 'arm64' && !is_c_decl && raw.trim_space() == 'inline' {
+			if is_c_decl && raw.trim_space() == 'c_extern' {
+				b.m.linked_c_externs[node.value_text().trim_string_left('C.')] = true
+				continue
+			}
+			if b.m.target.uses_native_ssa() && !is_c_decl && raw.trim_space() == 'inline' {
 				b.m.inline_fns[fn_name] = true
 				continue
 			}
@@ -4305,7 +4334,7 @@ fn (mut b Builder) register_string_plus_stubs() {
 	if many_id := b.register_runtime_function('string_plus_many', b.str_type, p_many) {
 		b.generate_string_plus_many_body(many_id)
 	}
-	if b.m.target.arch == 'arm64' {
+	if b.m.target.uses_native_ssa() {
 		for n in 3 .. max_short_join_parts + 1 {
 			b.register_short_string_join(n)
 		}
@@ -4352,7 +4381,7 @@ fn (mut b Builder) register_short_string_join(n int) {
 // copy of a borrowed/interior buffer use emit_make_owned_string.
 fn (mut b Builder) emit_make_string(block_id BlockID, data ValueID, len64 ValueID, is_lit int) ValueID {
 	is_lit_const := b.m.get_or_add_const(b.resolve_type(flat.source_type_int), is_lit.str())
-	if b.m.target.arch == 'arm64' && b.m.target.ptr_size == 8 {
+	if b.m.target.uses_native_ssa() {
 		return b.block_instr3(.inline_string_init, block_id, b.str_type, data, len64, is_lit_const)
 	}
 	ptr_string := b.m.type_store.get_ptr(b.str_type)
@@ -5311,7 +5340,7 @@ fn (mut b Builder) register_map_runtime_stubs() {
 		b.generate_map_find_body(find_id)
 	}
 
-	if b.m.target.arch == 'arm64' && b.m.target.ptr_size == 8 {
+	if b.m.target.uses_native_ssa() {
 		ptr_i64 := b.m.type_store.get_ptr(b.i64_type)
 		probe := b.register_synthetic_function('v_map_find_for_insert', b.i64_type, [
 			ptr_map,
@@ -5815,7 +5844,7 @@ fn (mut b Builder) generate_map_clone_body(func_id int) {
 	// A fresh map has no dense storage. Keep its clone lazy too, while
 	// still copying the key callbacks and alignment metadata below.
 	mut ready := blk_clone
-	if b.m.target.arch == 'arm64' {
+	if b.m.target.uses_native_ssa() {
 		storage := b.m.add_block(func_id, 'map_clone_storage')
 		ready = b.m.add_block(func_id, 'map_clone_metadata')
 		zero := b.m.get_or_add_const(b.i64_type, '0')
@@ -5903,7 +5932,7 @@ fn (mut b Builder) generate_map_clone_body(func_id int) {
 		b.block_instr1(.jmp, blk_bitmap, b.void_type, ValueID(blk_ready))
 	}
 
-	if b.m.target.arch == 'arm64' && b.m.target.ptr_size == 8 {
+	if b.m.target.uses_native_ssa() {
 		// calloc already gave the empty clone a valid zero-length index.
 		rebuild := b.m.add_block(func_id, 'map_clone_index')
 		done := b.m.add_block(func_id, 'map_clone_done')
@@ -6541,6 +6570,56 @@ fn (mut b Builder) register_native_arena() {
 	b.m.c_extern_symbols['realloc'] = 'v_arm64_arena_realloc'
 }
 
+// checked_allocator_symbols maps the libc allocation names that native code
+// calls for V's own allocations to the checked allocator's entry points.
+const checked_allocator_symbols = {
+	'malloc':         'v_checked_malloc'
+	'calloc':         'v_checked_calloc'
+	'realloc':        'v_checked_realloc'
+	'free':           'v_checked_free'
+	'aligned_alloc':  'v_checked_aligned_alloc'
+	'posix_memalign': 'v_checked_posix_memalign'
+}
+
+// libc_allocator_prefix names the externs of explicit `C.malloc`/`C.free` calls
+// in a checked build. They keep the libc symbol, see install_checked_allocator.
+const libc_allocator_prefix = '__v_libc_'
+
+// install_checked_allocator redirects V's allocations to the checked allocator.
+// The mapping is resolved by the amd64 and arm64 code generators when they emit
+// a symbol. Explicit `C.` calls keep the libc heap, as in the C backend: the
+// buffers of `getcwd` or `getline` are not tracked, and must reach libc's `free`.
+fn (mut b Builder) install_checked_allocator() {
+	for plain, checked in checked_allocator_symbols {
+		if checked !in b.source_fn_names {
+			// The driver left builtin's checked allocator out of this build.
+			return
+		}
+		if plain in b.source_fn_names || plain in b.m.export_c_names {
+			continue
+		}
+		if fn_id := b.c_fn_ids[plain] {
+			libc_name := libc_allocator_prefix + plain
+			params := b.m.type_store.types[b.c_fn_types[plain]].params.clone()
+			b.register_extern(libc_name, b.m.funcs[fn_id].typ, params)
+			b.m.c_extern_symbols[libc_name] = plain
+		}
+		b.m.c_extern_symbols[plain] = checked
+	}
+}
+
+// libc_allocator_name returns the extern that an explicit call of the C function
+// `name` uses.
+fn (b &Builder) libc_allocator_name(name string) string {
+	if name in checked_allocator_symbols {
+		libc_name := libc_allocator_prefix + name
+		if libc_name in b.c_fn_ids {
+			return libc_name
+		}
+	}
+	return name
+}
+
 fn (mut b Builder) allocation_ref(typ TypeID, name string) ValueID {
 	symbol := if b.native_prealloc { 'v_arm64_arena_${name}' } else { name }
 	return b.m.add_value(.func_ref, typ, symbol, b.runtime_fn_id(symbol))
@@ -7151,24 +7230,32 @@ fn (mut b Builder) register_wasm_memdup_stub() {
 
 fn (mut b Builder) register_pthread_compat_stubs() {
 	ptr_i8 := b.m.type_store.get_ptr(b.i8_type)
-	if zero_id := b.register_runtime_c_function('v_pthread_zero', b.u64_type, []TypeID{}) {
-		b.generate_const_body_with_params(zero_id, b.u64_type, '0', []TypeID{})
-	}
-	mut p_create := []TypeID{}
-	p_create << ptr_i8
-	p_create << b.i64_type
-	p_create << ptr_i8
-	p_create << ptr_i8
-	if create_id := b.register_runtime_c_function('v_pthread_create_with_stack', b.i32_type, p_create) {
-		// Without real atomics, a target stays on the pool's synchronous fallback.
-		if b.target_lowers_atomics() {
-			b.generate_pthread_create_body(create_id)
-		} else {
-			b.generate_const_body_with_params(create_id, b.i32_type, '11', p_create)
+	if !b.use_native_c_sources {
+		if zero_id := b.register_runtime_c_function('v_pthread_zero', b.u64_type, []TypeID{}) {
+			b.generate_const_body_with_params(zero_id, b.u64_type, '0', []TypeID{})
 		}
+	} else if b.target_lowers_atomics() {
+		return
 	}
+	// Without atomic and channel instructions the worker pool must run tasks
+	// synchronously. Keep the fallback private when the real helper is linked.
+	params := [ptr_i8, b.i64_type, ptr_i8, ptr_i8]
+	name := 'v_pthread_create_with_stack'
+	create_id := if b.use_native_c_sources {
+		b.register_synthetic_c_function_as(name, '__ssa_sync_worker_create', b.i32_type, params)
+	} else {
+		b.register_runtime_c_function(name, b.i32_type, params) or { return }
+	}
+	if b.target_lowers_atomics() {
+		b.generate_pthread_create_body(create_id)
+	} else {
+		b.generate_const_body_with_params(create_id, b.i32_type, '11', params)
+	}
+}
+
+fn (mut b Builder) register_rwlockattr_stub() {
 	mut p_setkind := []TypeID{}
-	p_setkind << ptr_i8
+	p_setkind << b.m.type_store.get_ptr(b.i8_type)
 	p_setkind << b.i32_type
 	if setkind_id := b.register_runtime_c_function('pthread_rwlockattr_setkind_np', b.i32_type,
 		p_setkind) {
@@ -7799,15 +7886,15 @@ fn (mut b Builder) generate_new_map_body(func_id int, keys_are_bytes bool) {
 		eq_ptr := b.map_state_field_ptr(entry, state, 10)
 		clone_ptr := b.map_state_field_ptr(entry, state, 11)
 		free_ptr := b.map_state_field_ptr(entry, state, 12)
-		// ARM64 hashes and compares 4- and 8-byte keys inline when the map has
+		// Both native targets hash and compare 4- and 8-byte keys inline when the map has
 		// no callbacks. The builtin integer callbacks would only add an
 		// indirect call to every lookup and comparison.
-		stored_hash := if b.m.target.arch == 'arm64' {
+		stored_hash := if b.m.target.uses_native_ssa() {
 			b.drop_builtin_map_callbacks(entry, hash_fn, ['map_hash_int_4', 'map_hash_int_8'])
 		} else {
 			hash_fn
 		}
-		stored_eq := if b.m.target.arch == 'arm64' {
+		stored_eq := if b.m.target.uses_native_ssa() {
 			b.drop_builtin_map_callbacks(entry, eq_fn, ['map_eq_int_4', 'map_eq_int_8'])
 		} else {
 			eq_fn
@@ -7994,7 +8081,7 @@ fn (mut b Builder) generate_map_find_body(func_id int) {
 
 // generate_map_exists_body supports generate map exists body handling for Builder.
 fn (mut b Builder) generate_map_exists_body(func_id int) {
-	if b.m.target.arch == 'arm64' && b.m.target.ptr_size == 8 {
+	if b.m.target.uses_native_ssa() {
 		b.generate_native_map_find_body(func_id, .exists)
 		return
 	}
@@ -8012,7 +8099,7 @@ fn (mut b Builder) generate_map_exists_body(func_id int) {
 
 // generate_map_get_body supports generate map get body handling for Builder.
 fn (mut b Builder) generate_map_get_body(func_id int) {
-	if b.m.target.arch == 'arm64' && b.m.target.ptr_size == 8 {
+	if b.m.target.uses_native_ssa() {
 		b.generate_native_map_find_body(func_id, .get)
 		return
 	}
@@ -8044,7 +8131,7 @@ fn (mut b Builder) generate_map_get_body(func_id int) {
 
 // generate_map_get_check_body supports generate map get check body handling for Builder.
 fn (mut b Builder) generate_map_get_check_body(func_id int) {
-	if b.m.target.arch == 'arm64' && b.m.target.ptr_size == 8 {
+	if b.m.target.uses_native_ssa() {
 		b.generate_native_map_find_body(func_id, .get_check)
 		return
 	}
@@ -8156,7 +8243,7 @@ fn (mut b Builder) generate_map_set_sized_body(func_id int) {
 	val_size_arg := b.func_add_argument(func_id, b.i64_type, 'val_size')
 	zero := b.m.get_or_add_const(b.i64_type, '0')
 
-	tag_slot := if b.m.target.arch == 'arm64' && b.m.target.ptr_size == 8 {
+	tag_slot := if b.m.target.uses_native_ssa() {
 		b.block_instr0(.alloca, entry, b.m.type_store.get_ptr(b.i64_type))
 	} else {
 		ValueID(0)
@@ -8334,7 +8421,7 @@ fn (mut b Builder) generate_map_set_sized_body(func_id int) {
 			slots := b.block_instr1(.load, commit, ptr_i8, b.map_state_field_ptr(commit, state, 6))
 			dest := b.block_instr2(.add, commit, b.m.type_store.get_ptr(b.i64_type), slots, offset)
 			tag := b.block_instr1(.load, commit, b.i64_type, tag_slot)
-			word := b.arm64_map_slot(commit, len, tag)
+			word := b.native_map_slot(commit, len, tag)
 			b.block_instr2(.store, commit, b.void_type, word, dest)
 			b.block_instr2(.store, commit, b.void_type, new_len, b.map_state_field_ptr(commit, state, 8))
 			b.block_instr0(.ret, commit, b.void_type)
@@ -8450,7 +8537,9 @@ fn (mut b Builder) generate_array_get_body(func_id int) {
 	data := b.block_instr1(.load, entry, ptr_i8, data_ptr)
 	elem_size32 := b.block_load_native_int(entry, elem_size_ptr)
 	elem_size := b.block_instr1(.zext, entry, b.i64_type, elem_size32)
-	offset := b.block_instr2(.mul, entry, b.i64_type, idx, elem_size)
+	// `idx` may come from a torn header length: anchor it before scaling.
+	checked_idx := b.block_emit_checked_index(entry, data, idx, elem_size)
+	offset := b.block_instr2(.mul, entry, b.i64_type, checked_idx, elem_size)
 	result := b.block_instr2(.add, entry, ptr_i8, data, offset)
 	b.block_instr1(.ret, entry, b.void_type, result)
 }
@@ -8473,33 +8562,51 @@ fn (mut b Builder) generate_array_slice_body(func_id int) {
 	data := b.block_instr1(.load, entry, ptr_i8, data_ptr)
 	elem_size32 := b.block_load_native_int(entry, elem_size_ptr)
 	elem_size := b.block_instr1(.zext, entry, b.i64_type, elem_size32)
-	offset := b.block_instr2(.mul, entry, b.i64_type, start, elem_size)
-	slice_data := b.block_instr2(.add, entry, ptr_i8, data, offset)
-	slice_len := b.block_instr2(.sub, entry, b.i64_type, end, start)
+	mut body := entry
+	mut slice_start := start
+	if b.checked_unsafe && 'cu_checked_index' in b.fn_ids
+		&& !b.in_checked_unsafe_runtime_func(func_id) {
+		// The header length may be torn: anchor both ends of a non-empty view
+		// in the real allocation before deriving its data pointer.
+		check_block := b.m.add_block(func_id, 'array_slice_checked')
+		body = b.m.add_block(func_id, 'array_slice_body')
+		non_empty := b.block_instr2(.gt, entry, b.i1_type, end, start)
+		b.block_instr3(.br, entry, b.void_type, non_empty, ValueID(check_block), ValueID(body))
+		checked_start := b.block_emit_checked_index(check_block, data, start, elem_size)
+		last := b.block_instr2(.sub, check_block, b.i64_type, end,
+			b.m.get_or_add_const(b.i64_type, '1'))
+		b.block_emit_checked_index(check_block, data, last, elem_size)
+		b.block_instr1(.jmp, check_block, b.void_type, ValueID(body))
+		slice_start = b.m.add_instr(.phi, body, b.i64_type, [checked_start, ValueID(check_block),
+			start, ValueID(entry)])
+	}
+	offset := b.block_instr2(.mul, body, b.i64_type, slice_start, elem_size)
+	slice_data := b.block_instr2(.add, body, ptr_i8, data, offset)
+	slice_len := b.block_instr2(.sub, body, b.i64_type, end, start)
 	zero_i64 := b.m.get_or_add_const(b.i64_type, '0')
-	negative_len := b.block_instr2(.lt, entry, b.i1_type, slice_len, zero_i64)
-	safe_slice_len := b.block_instr3(.select, entry, b.i64_type, negative_len, zero_i64,
+	negative_len := b.block_instr2(.lt, body, b.i1_type, slice_len, zero_i64)
+	safe_slice_len := b.block_instr3(.select, body, b.i64_type, negative_len, zero_i64,
 		slice_len)
-	old_offset_ptr := b.block_struct_field_ptr(entry, alloca_arr, b.array_type, 1)
-	old_offset32 := b.block_load_native_int(entry, old_offset_ptr)
-	old_offset := b.block_instr1(.zext, entry, b.i64_type, old_offset32)
-	total_offset := b.block_instr2(.add, entry, b.i64_type, old_offset, offset)
-	flags_ptr := b.block_struct_field_ptr(entry, alloca_arr, b.array_type, 4)
-	flags := b.block_instr1(.load, entry, b.u32_type, flags_ptr)
-	storage_flags := b.block_instr2(.and_, entry, b.u32_type, flags,
+	old_offset_ptr := b.block_struct_field_ptr(body, alloca_arr, b.array_type, 1)
+	old_offset32 := b.block_load_native_int(body, old_offset_ptr)
+	old_offset := b.block_instr1(.zext, body, b.i64_type, old_offset32)
+	total_offset := b.block_instr2(.add, body, b.i64_type, old_offset, offset)
+	flags_ptr := b.block_struct_field_ptr(body, alloca_arr, b.array_type, 4)
+	flags := b.block_instr1(.load, body, b.u32_type, flags_ptr)
+	storage_flags := b.block_instr2(.and_, body, b.u32_type, flags,
 		b.m.get_or_add_const(b.u32_type, '48'))
-	slice_flags := b.block_instr2(.or_, entry, b.u32_type, storage_flags,
+	slice_flags := b.block_instr2(.or_, body, b.u32_type, storage_flags,
 		b.m.get_or_add_const(b.u32_type, '64'))
-	managed := b.block_instr2(.and_, entry, b.u32_type, flags,
+	managed := b.block_instr2(.and_, body, b.u32_type, flags,
 		b.m.get_or_add_const(b.u32_type, '16'))
-	is_managed := b.block_instr2(.ne, entry, b.i1_type, managed,
+	is_managed := b.block_instr2(.ne, body, b.i1_type, managed,
 		b.m.get_or_add_const(b.u32_type, '0'))
-	has_data := b.block_instr2(.ne, entry, b.i1_type, data,
+	has_data := b.block_instr2(.ne, body, b.i1_type, data,
 		b.m.get_or_add_const(ptr_i8, '0'))
-	mark_managed := b.block_instr2(.and_, entry, b.i1_type, is_managed, has_data)
+	mark_managed := b.block_instr2(.and_, body, b.i1_type, is_managed, has_data)
 	mark_shared := b.m.add_block(func_id, 'array_slice_mark_shared')
 	finish := b.m.add_block(func_id, 'array_slice_finish')
-	b.block_instr3(.br, entry, b.void_type, mark_managed, ValueID(mark_shared), ValueID(finish))
+	b.block_instr3(.br, body, b.void_type, mark_managed, ValueID(mark_shared), ValueID(finish))
 	base_data := b.block_instr2(.sub, mark_shared, ptr_i8, data, old_offset)
 	shared_ptr := b.block_instr2(.sub, mark_shared, ptr_i8, base_data,
 		b.m.get_or_add_const(b.i64_type, '8'))
@@ -9739,6 +9846,11 @@ fn (mut b Builder) source_param_type_name(param flat.Node, fn_name string, modul
 		}
 		return flat.source_type_composition_one(.pointer, payload)
 	}
+	// The checker records the ABI of a mutable option as &?&T. The parsed
+	// &?T would make a guard read the caller's payload pointer as a value.
+	if param.is_mut && param_shape.has(.pointer_option) {
+		return b.checker_param_type_name(fn_name, module_name, idx) or { param.typ }
+	}
 	mut name := if param_shape.has(.pointer) || param_shape.has(.array_type) {
 		param.typ
 	} else {
@@ -10141,6 +10253,7 @@ fn (mut b Builder) reset_function_state() {
 	b.break_labels.clear()
 	b.continue_labels.clear()
 	b.pending_loop_label = ''
+	b.defer_result_value = 0
 	b.defer_body_ids.clear()
 	b.defer_active_slots.clear()
 	b.defer_body_enabled.clear()
@@ -10465,6 +10578,12 @@ fn (b &Builder) is_error_result_expr(id flat.NodeId, value ValueID, result_type 
 	if err_type == 0 {
 		return false
 	}
+	// The transformer already wraps explicit failures and propagated errors.
+	// An unwrapped value of the declared payload type is a successful result,
+	// even when that type implements IError.
+	if b.value_type(value) == b.option_value_type(result_type) && b.value_type(value) != b.void_type {
+		return false
+	}
 	if b.is_interface_type_id(err_type) && b.value_type(value) == err_type {
 		return true
 	}
@@ -10567,7 +10686,10 @@ fn (mut b Builder) build_stmt(id flat.NodeId) {
 						val = b.build_option_value(ret_type, expr_node.kind != .none_expr, val)
 					}
 				}
+				saved_result := b.defer_result_value
+				b.defer_result_value = val
 				b.emit_deferred_stmts()
+				b.defer_result_value = saved_result
 				b.emit1(.ret, b.void_type, val)
 			} else {
 				b.emit_void_return()
@@ -10825,6 +10947,12 @@ fn (mut b Builder) build_decl_assign(node flat.Node) {
 		}
 		if declared_storage_type > 0 {
 			rhs_val = b.coerce_expr_for_type(rhs_id, rhs_val, declared_storage_type)
+			if b.value_type(rhs_val) != declared_storage_type
+				&& b.m.type_store.types[declared_storage_type].kind == .struct_t {
+				if wrapped := b.wrap_declared_sum_variant(declared_storage_type, rhs_id, rhs_val) {
+					rhs_val = wrapped
+				}
+			}
 			value_typ := b.value_type(rhs_val)
 			// A scalar declared type must not retype an aggregate value: an
 			// unresolved declared type falls back to i64, and promoting a
@@ -12376,6 +12504,20 @@ fn (mut b Builder) build_expr(id flat.NodeId) ValueID {
 			b.build_stmt(id)
 			return b.m.get_or_add_const(b.i64_type, '0')
 		}
+		.defer_result {
+			ret_type := b.m.funcs[b.cur_func].typ
+			// A lexical scope can exit before the function returns.
+			value := if b.defer_result_value != 0 {
+				b.defer_result_value
+			} else {
+				b.default_value_for_type(ret_type)
+			}
+			index := types.defer_result_index(node) or { -1 }
+			if index >= 0 {
+				return b.load_struct_field_from_value(value, ret_type, 'arg${index}')
+			}
+			return value
+		}
 		.dump_expr {
 			if node.children_count > 0 {
 				return b.build_expr(b.a.child(&node, 0))
@@ -13346,6 +13488,12 @@ fn (mut b Builder) sizeof_expr_operand(id flat.NodeId) int {
 			return b.m.type_size(b.float_literal_type(id, node))
 		}
 		else {
+			// The checker records a type for only some expression nodes, so
+			// resolve the remaining ones (an arithmetic operand, for example)
+			// instead of reporting a size of 0.
+			if b.tc != unsafe { nil } {
+				return b.sizeof_type_name(b.tc.resolve_type(id).source_type_id())
+			}
 			return 0
 		}
 	}
@@ -15847,6 +15995,17 @@ fn (mut b Builder) sum_name_for_ssa_type(typ TypeID) ?u32 {
 	return b.sum_by_ssa_type[typ] or { return none }
 }
 
+// A typed temporary can hold a sum even when its initializer is a
+// smartcast payload. Use the source variant since int and i64 can share
+// an SSA type. The initializer has already been evaluated.
+fn (mut b Builder) wrap_declared_sum_variant(typ TypeID, id flat.NodeId, value ValueID) ?ValueID {
+	sum_name := b.sum_name_for_ssa_type(typ) or { return none }
+	variant := b.find_sum_variant(sum_name, b.checked_expr_type_name(id)) or { return none }
+	tag := b.sum_variant_index(sum_name, variant)
+	if tag <= 0 { return none }
+	return b.wrap_sum_value(typ, variant, tag, value)
+}
+
 // wrap_value_in_sum wraps `value` as the variant of the sum type `typ` that
 // has its exact SSA type, or returns none when `typ` is not a sum type or no
 // variant matches.
@@ -16130,7 +16289,9 @@ fn (mut b Builder) build_prefix(node flat.Node, id flat.NodeId) ValueID {
 			if fixed_type_name := b.fixed_array_expr_type_name(child_id) {
 				return b.emit1(.bitcast, b.resolve_type(fixed_type_name), val)
 			}
-			return b.emit1(.load, b.deref_type(val), val)
+			elem_type := b.deref_type(val)
+			b.emit_checked_deref(val, elem_type)
+			return b.emit1(.load, elem_type, val)
 		}
 		else {
 			return val
@@ -16248,7 +16409,9 @@ fn (mut b Builder) build_lvalue_addr(id flat.NodeId) ValueID {
 		}
 		.prefix {
 			if node.op == .mul && node.children_count > 0 {
-				return b.build_expr(b.a.child(&node, 0))
+				ptr := b.build_expr(b.a.child(&node, 0))
+				b.emit_checked_deref(ptr, b.deref_type(ptr))
+				return ptr
 			}
 		}
 		else {}
@@ -16277,7 +16440,10 @@ fn (mut b Builder) build_selector_addr(node flat.Node) ValueID {
 	if node.children_count == 0 {
 		return b.m.get_or_add_const(b.m.type_store.get_ptr(b.i8_type), '0')
 	}
-	base_id := b.a.child(&node, 0)
+	mut base_id := b.a.child(&node, 0)
+	for b.a.nodes[int(base_id)].kind == .paren {
+		base_id = b.a.child(&b.a.nodes[int(base_id)], 0)
+	}
 	base := b.a.nodes[int(base_id)]
 	if base.kind == .ident && base.value_text() == 'C' && node.value_text() == 'errno' {
 		return b.native_errno_addr()
@@ -16322,6 +16488,7 @@ fn (mut b Builder) build_selector_addr(node flat.Node) ValueID {
 			// or `(&Struct(ptr)).field` lvalue. Index straight off the pointer; if the
 			// pointee struct type is known the cast keeps it, otherwise re-derive it.
 			ptr_val := b.coerce_struct_ptr_for_field(base_val, base_id)
+			b.emit_checked_deref(ptr_val, b.deref_type(ptr_val))
 			return b.get_field_ptr(ptr_val, node.value_text())
 		}
 	}
@@ -16378,16 +16545,22 @@ fn (b &Builder) pointer_cast_struct_name(id flat.NodeId) ?u32 {
 }
 
 fn (mut b Builder) build_arrow_selector_base_ptr(base_id flat.NodeId, base flat.Node) ValueID {
+	mut ptr := ValueID(-1)
 	if base.kind == .ident {
 		if addr := b.vars.get(base.value_text()) {
-			return b.emit1(.load, b.deref_type(addr), addr)
+			ptr = b.emit1(.load, b.deref_type(addr), addr)
 		}
-	}
-	if base.kind == .selector && b.selector_has_addressable_root(&base) {
+	} else if base.kind == .selector && b.selector_has_addressable_root(&base) {
 		base_addr := b.build_selector_addr(base)
-		return b.emit1(.load, b.deref_type(base_addr), base_addr)
+		ptr = b.emit1(.load, b.deref_type(base_addr), base_addr)
 	}
-	return b.build_expr(base_id)
+	if ptr < 0 {
+		ptr = b.build_expr(base_id)
+	}
+	// Validate the full pointee before any field offset is applied, so a field
+	// read or write on freed or out-of-bounds memory panics like `*p` does.
+	b.emit_checked_deref(ptr, b.deref_type(ptr))
+	return ptr
 }
 
 // build_spawn_expr transfers evaluated call arguments to a pthread trampoline.
@@ -16507,10 +16680,12 @@ fn (mut b Builder) generate_spawn_trampoline(func_id int, packet_type TypeID, re
 	if never_returns {
 		// Arguments have been copied out of the packet before the terminating call.
 		b.block_instr2(.call, entry, b.void_type, free_ref, packet_raw)
+		b.emit_checked_call_target(entry, args[0])
 		b.m.add_instr(.call_indirect, entry, ret_type, args)
 		b.block_instr0(.unreachable, entry, b.void_type)
 		return
 	}
+	b.emit_checked_call_target(entry, args[0])
 	result := b.m.add_instr(.call_indirect, entry, ret_type, args)
 	b.block_instr2(.call, entry, b.void_type, free_ref, packet_raw)
 	if ret_type == b.void_type || detached {
@@ -16682,6 +16857,8 @@ fn (mut b Builder) build_call(id flat.NodeId, node flat.Node) ValueID {
 			if closure_addr := b.global_vars[global_name] {
 				getter_addr := b.get_field_ptr(closure_addr, 'closure_get_data')
 				getter := b.emit1(.load, b.deref_type(getter_addr), getter_addr)
+				// No target check here: the thunk passes the context in a volatile
+				// register, which any call before the getter can clobber.
 				return b.emit1(.call_indirect, b.m.type_store.get_ptr(b.i8_type), getter)
 			}
 		}
@@ -16871,6 +17048,9 @@ fn (mut b Builder) build_call(id flat.NodeId, node flat.Node) ValueID {
 	if actual_name.starts_with('C.') {
 		actual_name = actual_name[2..]
 		is_c_call = true
+	}
+	if is_c_call {
+		actual_name = b.libc_allocator_name(actual_name)
 	}
 	if actual_name == 'new_map_aligned' && '__ssa_new_map_aligned' in b.fn_ids {
 		actual_name = '__ssa_new_map_aligned'
@@ -17249,6 +17429,13 @@ fn (mut b Builder) build_call(id flat.NodeId, node flat.Node) ValueID {
 				continue
 			}
 			pt := b.m.type_store.types[param_type]
+			// A captured function can be stored as an integer code address.
+			// Pass that address to voidptr, even when the local has a stack slot.
+			if pt.kind == .ptr_t && pt.elem_type == b.i8_type
+				&& b.is_function_type_name(b.checked_expr_type_name(arg_id)) {
+				args << b.build_expr(arg_id)
+				continue
+			}
 			// isnil tests the stored pointer, including callbacks represented as integers.
 			if pt.kind == .ptr_t && resolved_name != 'isnil' {
 				arg_node := b.a.nodes[int(arg_id)]
@@ -17309,6 +17496,9 @@ fn (mut b Builder) build_call(id flat.NodeId, node flat.Node) ValueID {
 	}
 	if resolved_name in ['new_map', 'new_map_aligned'] && args.len >= 7 {
 		args = b.fix_native_map_callback_args(node, mut args)
+	}
+	if is_c_call {
+		b.emit_c_call_buffer_checks(resolved_name, args)
 	}
 	result := b.m.add_instr(.call, b.cur_block, ret_type, args)
 	if b.call_never_returns(id, resolved_name, is_c_call) {
@@ -17554,6 +17744,7 @@ fn (mut b Builder) generate_interface_method_dispatch(func_id int, interface_id 
 	b.cur_func = func_id
 	b.cur_func_ret_type = ret_type
 	entry := b.m.add_block(func_id, 'interface_dispatch')
+	b.cur_block = entry
 	mut args := []ValueID{cap: param_types.len}
 	for typ in param_types {
 		args << b.func_add_argument(func_id, typ, 'arg${args.len}')
@@ -17697,6 +17888,20 @@ fn (mut b Builder) generate_interface_method_dispatch(func_id int, interface_id 
 }
 
 fn (b &Builder) interface_concrete_method_id(impl_id u32, method string) ?int {
+	if direct := b.direct_interface_method_id(impl_id, method) { return direct }
+	if b.tc == unsafe { nil } { return none }
+	// An alias can inherit a method while retaining its own dispatch tag.
+	mut owner := impl_id
+	mut seen := []u32{}
+	for owner !in seen {
+		seen << owner
+		owner = b.tc.type_aliases.type_id(owner) or { return none }
+		if inherited := b.direct_interface_method_id(owner, method) { return inherited }
+	}
+	return none
+}
+
+fn (b &Builder) direct_interface_method_id(impl_id u32, method string) ?int {
 	impl_name := flat.source_type_name(impl_id).trim_left('&')
 	short_name := impl_name.all_after_last('.')
 	for candidate in [
@@ -17925,6 +18130,18 @@ fn (mut b Builder) coerce_expr_for_type(id flat.NodeId, value ValueID, param_typ
 		signed := int(id) >= 0 && value_type == b.wide_integer_type() && b.is_signed_wide_integer_expr(id)
 		return b.multi_convert(value, param_type, signed)
 	}
+	if param_type == b.wide_integer_type() && value_type != param_type {
+		// 128-bit storage is a two-limb struct, not an int_t, so scalars,
+		// floats, pointers and the multi-integer form all need converting.
+		signed := int(id) >= 0 && b.is_signed_wide_integer_expr(id)
+		if b.is_multi_type(value_type) {
+			return b.multi_convert(value, param_type, signed)
+		}
+		if b.is_int_type(value_type) || b.is_float_type(value_type)
+			|| b.is_pointer_type(value_type) {
+			return b.convert_wide_integer(value, param_type, signed)
+		}
+	}
 	if b.is_int_type(param_type) && b.is_int_type(value_type) {
 		return b.coerce_numeric_value(value, param_type)
 	}
@@ -17945,6 +18162,34 @@ fn (mut b Builder) build_typed_call_arg(id flat.NodeId, param_type TypeID, allow
 	}
 	value := b.build_expr(id)
 	value_type := b.value_type(value)
+	if value_type != param_type {
+		owner := if b.is_pointer_type(value_type) { b.deref_type(value) } else { value_type }
+		target := if b.is_pointer_type(param_type) {
+			b.m.type_store.types[param_type].elem_type
+		} else {
+			param_type
+		}
+		if owner != target && b.is_struct_type(target) && owner in b.struct_embeds {
+			if path := b.embedded_arg_path(owner, target, []TypeID{}) {
+				mut address := value
+				if !b.is_pointer_type(value_type) {
+					address = b.emit0(.alloca, b.m.type_store.get_ptr(owner))
+					b.emit2(.store, b.void_type, value, address)
+				}
+				for field in path {
+					address = b.get_field_ptr(address, field)
+					if b.is_pointer_type(b.deref_type(address)) {
+						address = b.emit1(.load, b.deref_type(address), address)
+					}
+				}
+				return if b.is_pointer_type(param_type) {
+					address
+				} else {
+					b.emit1(.load, target, address)
+				}
+			}
+		}
+	}
 	if b.is_sum_type_id(param_type) && value_type != param_type {
 		mut target_name := b.ssa_type_names[param_type] or { '' }
 		if target_name.len == 0 {
@@ -18215,7 +18460,11 @@ fn (mut b Builder) build_array_pop_call(id flat.NodeId, base_id flat.NodeId) Val
 	len32 := b.block_load_native_int(b.cur_block, len_ptr)
 	len64 := b.emit1(.zext, b.i64_type, len32)
 	one := b.m.get_or_add_const(b.i64_type, '1')
-	index := b.emit2(.sub, b.i64_type, len64, one)
+	mut index := b.emit2(.sub, b.i64_type, len64, one)
+	// The header length may be torn: anchor `last()` at `data` before calling
+	// array_get, which the arm64 backend lowers inline without its SSA body.
+	data := b.load_struct_field_from_value(base, b.array_type, 'data')
+	index = b.emit_checked_index(data, index, b.m.type_size(elem_type))
 	ptr_i8 := b.m.type_store.get_ptr(b.i8_type)
 	fn_ref := b.m.add_value(.func_ref, ptr_i8, 'array_get', b.runtime_fn_id('array_get'))
 	elem_ptr := b.emit3(.call, ptr_i8, fn_ref, base, index)
@@ -18258,13 +18507,15 @@ fn (mut b Builder) build_array_pop_left_call(id flat.NodeId, base_id flat.NodeId
 fn (mut b Builder) build_array_first_last_call(id flat.NodeId, base_id flat.NodeId, method string) ValueID {
 	base := b.build_expr(base_id)
 	elem_type := b.array_method_elem_type(id, base_id)
-	index := if method == 'last' {
+	mut index := if method == 'last' {
 		len := b.load_struct_field_from_value(base, b.array_type, 'len')
 		one := b.m.get_or_add_const(b.i64_type, '1')
 		b.emit2(.sub, b.i64_type, len, one)
 	} else {
 		b.m.get_or_add_const(b.i64_type, '0')
 	}
+	data := b.load_struct_field_from_value(base, b.array_type, 'data')
+	index = b.emit_checked_index(data, index, b.m.type_size(elem_type))
 	ptr_i8 := b.m.type_store.get_ptr(b.i8_type)
 	fn_ref := b.m.add_value(.func_ref, ptr_i8, 'array_get', b.runtime_fn_id('array_get'))
 	elem_ptr := b.emit3(.call, ptr_i8, fn_ref, base, index)
@@ -18531,6 +18782,7 @@ fn (mut b Builder) build_indirect_call_value(id flat.NodeId, node flat.Node, cal
 		}
 		args << arg
 	}
+	b.emit_checked_call_target(b.cur_block, callee)
 	result := b.m.add_instr(.call_indirect, b.cur_block, abi_result_type, args)
 	// A function value or closure can panic like a direct callee.
 	b.emit_panic_check()
@@ -19351,7 +19603,10 @@ fn (mut b Builder) build_selector(id flat.NodeId, node flat.Node) ValueID {
 			return b.m.add_value(.func_ref, reference_type, name, fn_idx)
 		}
 	}
-	qualified_name := b.selector_qualified_name(node)
+	mut qualified_name := b.selector_qualified_name(node)
+	if qualified_name.starts_with('C.') {
+		qualified_name = 'C.' + b.libc_allocator_name(qualified_name[2..])
+	}
 	if qualified_name.len > 0 {
 		if fn_idx := b.fn_ids[qualified_name] {
 			reference_type := if b.m.funcs[fn_idx].is_c_extern {
@@ -19497,6 +19752,9 @@ fn (mut b Builder) build_selector(id flat.NodeId, node flat.Node) ValueID {
 		if base_type.kind == .ptr_t && base_type.elem_type > 0
 			&& base_type.elem_type < b.m.type_store.types.len
 			&& b.m.type_store.types[base_type.elem_type].kind == .struct_t {
+			// Validate the pointee of a pointer-base selector read, which does
+			// not go through build_arrow_selector_base_ptr.
+			b.emit_checked_deref(base_val, base_type.elem_type)
 			field_ptr := b.get_field_ptr(base_val, field_name)
 			return b.load_selector_field(node, base_type.elem_type, field_ptr)
 		}
@@ -19930,14 +20188,7 @@ fn (mut b Builder) build_index(id flat.NodeId, node flat.Node) ValueID {
 				return b.emit1(.load, elem_type, elem_ptr)
 			}
 			elem_type := if base_type.elem_type > 0 { base_type.elem_type } else { b.i8_type }
-			elem_size := b.m.type_size(elem_type)
-			offset := if elem_size > 1 {
-				elem_size_const := b.m.get_or_add_const(b.i64_type, '${elem_size}')
-				b.emit2(.mul, b.i64_type, index, elem_size_const)
-			} else {
-				index
-			}
-			elem_ptr := b.emit2(.add, base_typ, base, offset)
+			elem_ptr := b.pointer_index_addr(base, base_typ, index, elem_type)
 			return b.emit1(.load, elem_type, elem_ptr)
 		}
 	}
@@ -20114,14 +20365,7 @@ fn (mut b Builder) build_index_addr(id flat.NodeId, node flat.Node) ValueID {
 				return b.build_array_data_index_addr(base, index, elem_type)
 			}
 			elem_type := if base_type.elem_type > 0 { base_type.elem_type } else { b.i8_type }
-			elem_size := b.m.type_size(elem_type)
-			offset := if elem_size > 1 {
-				elem_size_const := b.m.get_or_add_const(b.i64_type, '${elem_size}')
-				b.emit2(.mul, b.i64_type, index, elem_size_const)
-			} else {
-				index
-			}
-			return b.emit2(.add, base_typ, base, offset)
+			return b.pointer_index_addr(base, base_typ, index, elem_type)
 		}
 	}
 	b.emit_array_value_bounds_check(header.length, index, check_kind)
@@ -20338,7 +20582,7 @@ fn (mut b Builder) build_struct_init(id flat.NodeId, node flat.Node) ValueID {
 		// Keep native string fields in SSA form until the descriptor is consumed.
 		// Evaluate explicit fields and defaults in the usual source order.
 		typ := b.m.type_store.types[typ_id]
-		direct := b.m.target.arch == 'arm64' && b.m.target.ptr_size == 8
+		direct := b.m.target.uses_native_ssa()
 			&& (typ_id == b.str_type || struct_name_id == flat.source_type_string)
 			&& typ.field_names == ['str', 'len', 'is_lit'] && typ.fields.len == 3
 			&& b.m.struct_field_size(typ_id, 0) == 8 && b.m.struct_field_size(typ_id, 1) == 8
@@ -20897,7 +21141,7 @@ fn (mut b Builder) build_string_interp(node flat.Node) ValueID {
 	// A single join avoids allocating and copying each growing prefix.
 	// Evaluate parts in source order and pass their addresses individually
 	// for short joins or as a contiguous array for longer ones.
-	join := b.m.target.arch == 'arm64' && n >= 3 && 'string_plus_many' in b.fn_ids
+	join := b.m.target.uses_native_ssa() && n >= 3 && 'string_plus_many' in b.fn_ids
 	short := join && n <= max_short_join_parts
 	mut args := []ValueID{}
 	if short {
@@ -20967,6 +21211,9 @@ fn (mut b Builder) get_field_ptr(base_addr ValueID, field_name string) ValueID {
 	for b.is_pointer_type(owner) {
 		address = b.emit1(.load, owner, address)
 		owner = b.deref_type(address)
+		// A pointer read back from a slot has lost its origin; validate its
+		// pointee before applying any field offset.
+		b.emit_checked_deref(address, owner)
 	}
 	if owner > 0 && owner < b.m.type_store.types.len {
 		storage_field := if owner == b.map_type && field_name == 'data' {
@@ -21020,6 +21267,29 @@ fn (b &Builder) canonical_sum_field_name(sum_type TypeID, requested string) stri
 		}
 	}
 	return requested
+}
+
+// Match only actual embeds, even if an ordinary field has the target type.
+fn (b &Builder) embedded_arg_path(owner TypeID, target TypeID, seen []TypeID) ?[]string {
+	if owner in seen || owner !in b.struct_embeds { return none }
+	typ := b.m.type_store.types[owner]
+	mut visited := seen.clone()
+	visited << owner
+	for index in b.struct_embeds[owner] {
+		field := typ.fields[index]
+		child := if b.is_pointer_type(field) {
+			b.m.type_store.types[field].elem_type
+		} else {
+			field
+		}
+		if child == target { return [typ.field_names[index]] }
+		if nested := b.embedded_arg_path(child, target, visited) {
+			mut path := [typ.field_names[index]]
+			path << nested
+			return path
+		}
+	}
+	return none
 }
 
 // embedded_field_path retains each embed so pointer fields are loaded before their members.
@@ -21972,9 +22242,13 @@ fn (mut b Builder) register_synthetic_function(name string, ret TypeID, params [
 }
 
 fn (mut b Builder) register_synthetic_c_function(name string, ret TypeID, params []TypeID) int {
-	extern_name := 'C.${name}'
 	// Only the C-qualified call should reach the helper when V owns the bare name.
-	synthetic_name := if b.source_fn_names[name] { extern_name } else { name }
+	synthetic_name := if b.source_fn_names[name] { 'C.${name}' } else { name }
+	return b.register_synthetic_c_function_as(name, synthetic_name, ret, params)
+}
+
+fn (mut b Builder) register_synthetic_c_function_as(name string, synthetic_name string, ret TypeID, params []TypeID) int {
+	extern_name := 'C.${name}'
 	func_id := b.register_synthetic_function(synthetic_name, ret, params)
 	fn_type := b.fn_types[synthetic_name]
 	b.fn_ids[extern_name] = func_id

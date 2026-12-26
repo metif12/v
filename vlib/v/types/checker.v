@@ -376,6 +376,8 @@ pub:
 	// source_is_prefix reports that the result aliases storage at or below `source_suffix`
 	// of the argument, but not a known exact path (a path widened through recursion).
 	source_is_prefix bool
+	// An interface result can borrow from a source through its hidden payload.
+	boxed_borrow bool
 }
 
 // LocalBinding represents local binding data used by types.
@@ -557,6 +559,8 @@ struct GeneratedOwnershipCopies {
 mut:
 	borrowed_projection_reads map[int]bool
 	index_move_reads          map[int]bool
+	// Reads in borrowed_projection_reads whose copy may share string literals.
+	literal_sharing_reads map[int]bool
 }
 
 // TypeCache represents type cache data used by types.
@@ -1557,6 +1561,7 @@ pub mut:
 	checking_concrete_members     bool                 // check_concrete_instance_members is checking a clone
 	module_diagnostic_root        string
 	autofree_mode                 bool
+	ownership_mode                bool
 	no_main                       bool
 	nofloat                       bool
 	is_js_backend                 bool
@@ -1739,6 +1744,8 @@ pub mut:
 	// (vlang/rfcs#35). Several modules may declare the same short name;
 	// uses resolve V-strict, see check_custom_attribute_uses.
 	attribute_schemas map[string][]AttributeSchema
+	// max_generic_instances is the `-max-generic-instances` cap passed to transform.
+	max_generic_instances u64 = 4096
 mut:
 	checked_library_body_count int
 	// Used only by the sequential allocator argument materialization pass.
@@ -1916,6 +1923,7 @@ fn (tc &TypeChecker) fork_program_view(ast &flat.FlatAst, direct_dependencies_by
 		valid_resolution_fast:                 tc.valid_resolution_fast
 		is_js_backend:                         tc.is_js_backend
 		cross_target_prefs:                    tc.cross_target_prefs
+		max_generic_instances:                 tc.max_generic_instances
 		orm_schema:                            tc.orm_schema
 		enable_globals:                        tc.enable_globals
 		disable_explicit_mutability:           tc.disable_explicit_mutability
@@ -2086,6 +2094,7 @@ fn (tc &TypeChecker) fork_program_view(ast &flat.FlatAst, direct_dependencies_by
 		check_generic_bodies:                  tc.check_generic_bodies
 		module_diagnostic_root:                tc.module_diagnostic_root
 		autofree_mode:                         tc.autofree_mode
+		ownership_mode:                        tc.ownership_mode
 		no_main:                               tc.no_main
 		nofloat:                               tc.nofloat
 		warn_about_allocs:                     tc.warn_about_allocs
@@ -2343,6 +2352,15 @@ pub fn (tc &TypeChecker) fork_for_parallel_transform(ast &flat.FlatAst) &TypeChe
 		&TypeCache(unsafe { nil })
 	})
 	return forked
+}
+
+// detach_resolved_calls gives a transform fork its own copy of the checker's resolved
+// calls. A worker with a private copy of the AST rewrites calls to generic functions in
+// that copy and clears the entries of the rewritten nodes: in a table shared with the
+// other workers, that would take the entry from a node that they have not rewritten.
+pub fn (mut tc TypeChecker) detach_resolved_calls() {
+	tc.resolved_calls = tc.resolved_calls.clone()
+	tc.resolved_call_set = tc.resolved_call_set.clone()
 }
 
 // ensure_private_transform_signatures detaches the signature tables before a
@@ -6944,7 +6962,7 @@ fn (tc &TypeChecker) const_type_for_name(name string) ?Type {
 // const keeps the bare key and the builtin const moves to `builtin.name`; builtin
 // code finds it through shadowed_builtin_const_key.
 fn (mut tc TypeChecker) const_decl_key(name string) string {
-	qname := tc.qualify_name(name)
+	qname := tc.qualify_const_name(name)
 	if qname != name || name.contains('.') {
 		return qname
 	}
@@ -6969,6 +6987,15 @@ fn (mut tc TypeChecker) const_decl_key(name string) string {
 		}
 	}
 	return name
+}
+
+// qualify_const_name qualifies the name of a const of the current module. qualify_name
+// keeps `u1` or `i5` bare, because they are types too, but a const can have such a name.
+fn (tc &TypeChecker) qualify_const_name(name string) string {
+	if flat.is_custom_integer_name(name) && tc.cur_module !in ['', 'main', 'builtin'] {
+		return '${tc.cur_module}.${name}'
+	}
+	return tc.qualify_name(name)
 }
 
 fn builtin_const_key(name string) string {
@@ -7043,7 +7070,7 @@ fn (tc &TypeChecker) const_key_for_name(name string) ?string {
 	if key := tc.shadowed_builtin_const_key(name) {
 		return key
 	}
-	qname := tc.qualify_name(name)
+	qname := tc.qualify_const_name(name)
 	if qname in tc.const_types && tc.bare_const_key_is_visible(qname) {
 		return qname
 	}
@@ -7136,6 +7163,12 @@ pub fn (tc &TypeChecker) qualify_fn_name(name string) string {
 		return name
 	}
 	return '${tc.cur_module}.${name}'
+}
+
+// is_disabled_fn reports whether the function `name` of the current module is an
+// `@[if flag ?]` function whose body is compiled out.
+fn (tc &TypeChecker) is_disabled_fn(name string) bool {
+	return tc.a.disabled_fns.len > 0 && tc.qualify_fn_name(name) in tc.a.disabled_fns
 }
 
 fn (tc &TypeChecker) local_bare_fn_key(name string) ?string {
@@ -7816,8 +7849,10 @@ fn (tc &TypeChecker) qualify_type_text_impl(typ_id u32, resolution bool, generic
 	if resolution && shape.has(.dotted) {
 		// Keep concrete caller types locked while resolving a foreign generic body.
 		// Generic bases retain their canonical specialization spelling below.
-		if tc.cur_module != 'main' && tc.cur_module.len > 0
-			&& syntax.main_base() != 0 && !flat.source_type_shape(syntax.main_base()).has(.dotted) {
+		// The reading module is the active one, or the file's when an unscoped
+		// resolution view parses compiler-produced text without rebasing bare names.
+		if syntax.main_base() != 0 && !flat.source_type_shape(syntax.main_base()).has(.dotted)
+			&& tc.type_text_reading_module() !in ['', 'main'] {
 			base_id := syntax.main_base()
 			if _ := tc.resolve_import_alias('main') {
 			} else if base_id !in tc.struct_generic_params && base_id !in tc.sum_generic_params
@@ -7842,12 +7877,27 @@ fn (tc &TypeChecker) qualify_type_text_impl(typ_id u32, resolution bool, generic
 			if candidates.len == 1 {
 				return candidates[0]
 			}
+			// A nested import records its path and its file-local spelling for
+			// the same symbol. Before that type is collected, resolve the
+			// spelling just like an explicit `shape.Value` in this file.
+			if !resolution && candidates.len == 2 {
+				return tc.resolve_imported_type_text(candidates[1])
+			}
 		}
 	}
 	if resolution {
 		return tc.qualify_resolution_type_name(clean_id)
 	}
 	return tc.qualify_type_name(clean_id)
+}
+
+// type_text_reading_module returns the active module, or the module of the current
+// file in an unscoped resolution view.
+fn (tc &TypeChecker) type_text_reading_module() string {
+	if tc.cur_module.len > 0 {
+		return tc.cur_module
+	}
+	return tc.file_modules[tc.cur_file] or { '' }
 }
 
 // qualify_fn_type_text qualifies normalized parameter and result IDs.
@@ -8337,15 +8387,21 @@ fn (mut tc TypeChecker) check_unused_import_diagnostics() {
 	tc.cur_module = final_module
 }
 
-// node_uses_qualified_attribute reports whether the attributes of `id`, or of
+// node_uses_imported_attribute reports whether the attributes of `id`, or of
 // its struct fields or enum values, name a schema of `qualifier` or
 // `module_path`, as the dotted form `@[mod.Skip]` of a custom attribute does
-// (vlang/rfcs#35).
-fn (tc &TypeChecker) node_uses_qualified_attribute(id flat.NodeId, qualifier string, module_path string) bool {
-	if qualifier.len == 0 && module_path.len == 0 {
+// (vlang/rfcs#35), or one of the `selective_names`, as `@[Skip]` does after
+// `import mod { Skip }`.
+fn (tc &TypeChecker) node_uses_imported_attribute(id flat.NodeId, qualifier string, module_path string, selective_names []string) bool {
+	if qualifier.len == 0 && module_path.len == 0 && selective_names.len == 0 {
 		return false
 	}
-	if attribute_pieces_name_module(tc.declaration_attributes[int(id)], qualifier, module_path) {
+	pieces := tc.declaration_attributes[int(id)]
+	if attribute_pieces_name_module(pieces, qualifier, module_path) {
+		return true
+	}
+	if selective_names.len > 0 && pieces.len > 0
+		&& attribute_pieces_name_selective_import(pieces, tc.declaration_attribute_kinds[int(id)], selective_names) {
 		return true
 	}
 	node := tc.a.node(id)
@@ -8367,7 +8423,8 @@ fn (tc &TypeChecker) node_uses_qualified_attribute(id flat.NodeId, qualifier str
 		if child.kind == .field_decl {
 			meta = meta[1..]
 		}
-		if attribute_pieces_name_module(meta, qualifier, module_path) {
+		if attribute_pieces_name_module(meta, qualifier, module_path)
+			|| attribute_pieces_name_selective_import(meta, child.attribute_kinds_id(), selective_names) {
 			return true
 		}
 	}
@@ -8381,6 +8438,34 @@ fn attribute_pieces_name_module(pieces []string, qualifier string, module_path s
 		name := raw.all_before(':').trim_space()
 		idx := name.last_index('.') or { continue }
 		if name[..idx] == qualifier || name[..idx] == module_path {
+			return true
+		}
+	}
+	return false
+}
+
+// attribute_pieces_name_selective_import reports whether an attribute use names
+// one of `selective_names` without a module, as `@[Skip]` does. Call arguments
+// and quoted attributes (`@['Skip']`) name no schema. `kinds_id` is the spelling
+// id of the comma-separated piece kinds, or 0 when they are not known.
+fn attribute_pieces_name_selective_import(pieces []string, kinds_id u32, selective_names []string) bool {
+	if selective_names.len == 0 || pieces.len == 0 {
+		return false
+	}
+	kinds := if kinds_id != 0 {
+		flat.source_type_name(kinds_id).split(',').map(it.int())
+	} else {
+		[]int{}
+	}
+	mut i := 0
+	for i < pieces.len {
+		start := i
+		i = flat.attribute_use_end(kinds, i)
+		if start < kinds.len && kinds[start] & flat.attribute_kind_no_arg != 0 {
+			continue
+		}
+		base := pieces[start].all_before(':').trim_space()
+		if flat.attribute_schema_name_candidate(base) && base in selective_names {
 			return true
 		}
 	}
@@ -8674,9 +8759,10 @@ fn (tc &TypeChecker) import_is_used(import_id flat.NodeId, import_node flat.Node
 			|| (value_has_dot && type_text_contains_qualified_import(value_text, module_path))) {
 			return true
 		}
-		// A module-qualified attribute name (`@[mod.Skip]`) is a use of the
-		// module even though no selector expression names it (vlang/rfcs#35).
-		if tc.node_uses_qualified_attribute(flat.NodeId(idx), alias_text, module_path) {
+		// A module-qualified attribute name (`@[mod.Skip]`), or the bare name of a
+		// selectively imported schema (`@[Skip]`), is a use of the module even
+		// though no selector expression names it (vlang/rfcs#35).
+		if tc.node_uses_imported_attribute(flat.NodeId(idx), alias_text, module_path, selective_names) {
 			return true
 		}
 		for constraint_id in node.generic_constraint_ids() {
@@ -10112,11 +10198,18 @@ fn (mut tc TypeChecker) annotate_fn_node(id flat.NodeId, node flat.Node) {
 		tc.insert_fn_param_binding(param_id, tc.a.node(param_id))
 	}
 	tc.insert_implicit_veb_ctx(node)
+	error_count := tc.errors.len
 	for i in 0 .. node.children_count {
 		child := tc.a.child_node(&node, i)
 		if child.kind != .param {
 			tc.annotate_node(tc.a.child(&node, i))
 		}
+	}
+	if tc.errors.len > error_count && !tc.a.specialized_fn_nodes[int(id)] {
+		// Inferring the type arguments of a call checks its arguments, and here the
+		// values of a type parameter have no type yet: `x.attrs['k']` of `x T` is not
+		// known to index a map. The instances are checked with the concrete types.
+		tc.defer_open_collection_errors(node, error_count)
 	}
 	tc.pop_scope()
 	tc.fn_context = saved_fn_context
@@ -13405,6 +13498,7 @@ fn (mut tc TypeChecker) check_c_js_generic_declarations() {
 				continue
 			}
 			if !node.value.starts_with('C.') && !node.value.starts_with('JS.')
+				&& !node.value.starts_with('TS.')
 				&& !tc.file_declares_c_js_fn(node.pos.id, mut c_js_fn_files) {
 				continue
 			}
@@ -13451,6 +13545,9 @@ fn (tc &TypeChecker) c_js_declaration_namespace(id flat.NodeId, node &flat.Node)
 	if node.value.starts_with('JS.') {
 		return 'JS'
 	}
+	if node.value.starts_with('TS.') {
+		return 'TS'
+	}
 	pos := tc.source_line_declaration_pos(id)
 	source := tc.source_for_span(pos)?
 	line := source[pos.offset..pos.end]
@@ -13460,19 +13557,22 @@ fn (tc &TypeChecker) c_js_declaration_namespace(id flat.NodeId, node &flat.Node)
 	if line.starts_with('fn JS.') {
 		return 'JS'
 	}
+	if line.starts_with('fn TS.') {
+		return 'TS'
+	}
 	return none
 }
 
 // file_declares_c_js_fn reports whether the source of the file `file_id` has a
-// `fn C.` or `fn JS.` in it: without one, no line of the file starts with them
-// (see c_js_declaration_namespace). `files` keeps the answers.
+// `fn C.`, `fn JS.` or `fn TS.` in it: without one, no line of the file starts
+// with them (see c_js_declaration_namespace). `files` keeps the answers.
 fn (tc &TypeChecker) file_declares_c_js_fn(file_id int, mut files map[int]bool) bool {
 	if declares := files[file_id] {
 		return declares
 	}
 	file := tc.a.source_files[file_id] or { return false }
 	source := tc.source_texts_by_file[file.name] or { '' }
-	declares := source.contains('fn C.') || source.contains('fn JS.')
+	declares := source.contains('fn C.') || source.contains('fn JS.') || source.contains('fn TS.')
 	files[file_id] = declares
 	return declares
 }
@@ -13931,7 +14031,7 @@ fn (tc &TypeChecker) should_check_type_declaration_name(id flat.NodeId, node fla
 }
 
 fn snake_case_name_is_valid(name string) bool {
-	if name.starts_with('C.') || name.starts_with('JS.') {
+	if name.starts_with('C.') || name.starts_with('JS.') || name.starts_with('TS.') {
 		return true
 	}
 	// Names with `__` are valid in ordinary files, but `check_snake_case_name` rejects
@@ -13941,7 +14041,7 @@ fn snake_case_name_is_valid(name string) bool {
 }
 
 fn pascal_case_name_is_valid(name string) bool {
-	if name.starts_with('C.') || name.starts_with('JS.') {
+	if name.starts_with('C.') || name.starts_with('JS.') || name.starts_with('TS.') {
 		return true
 	}
 	short_name := name.all_after_last('.')
@@ -17254,8 +17354,14 @@ fn (mut tc TypeChecker) check_struct_implements(node_id flat.NodeId, node flat.N
 		$if ownership ? {
 			// Ownership markers carry checker metadata without an interface declaration.
 			// A declared type with the same name still follows normal implements checking.
-			if !is_generic && flat.source_type_name(lookup_id) in ['Owned', 'Copy', 'Drop']
+			if !is_generic && flat.source_type_name(lookup_id) in ['Owned', 'Copy', 'Drop',
+				'MustConsume']
 				&& !tc.is_known_type_text(lookup_id) {
+				if lookup_id == ownership_source_must_consume && !tc.is_known_type_text(ownership_source_copy)
+					&& ownership_source_copy in struct_decl_implements_ids(node.typ) {
+					tc.record_error_at(.assignment_mismatch, 'a struct cannot implement both `Copy` and `MustConsume`',
+						node_id, diagnostic_pos)
+				}
 				continue
 			}
 		}
@@ -18018,7 +18124,8 @@ fn (mut tc TypeChecker) record_invalid_type_module_qualifier(name string, node_i
 }
 
 fn (tc &TypeChecker) unknown_type_module_qualifier(name string, node_id flat.NodeId) ?string {
-	if !name.contains('.') || name.starts_with('C.') || name.starts_with('JS.') {
+	if !name.contains('.') || name.starts_with('C.') || name.starts_with('JS.')
+		|| name.starts_with('TS.') {
 		return none
 	}
 	// Dots in generic arguments belong to their types, not to the module
@@ -19023,6 +19130,10 @@ const builtin_attribute_names = [
 	'minify',
 	'name',
 	'must_use',
+	'never_panics',
+	'total',
+	'no_io',
+	'no_nan',
 	'naked',
 	'noalloc',
 	'allocator',
@@ -20223,7 +20334,16 @@ fn (tc &TypeChecker) attribute_unknown_hint(name string, module string) string {
 
 // attribute_use_schema resolves a schema in the scope where its name was written.
 fn (tc &TypeChecker) attribute_use_schema(name string, module string, file string) ?AttributeSchema {
-	resolved := flat.source_type_name(tc.resolve_imported_type_text_in_file(flat.source_type_id(name), file))
+	name_id := flat.source_type_id(name)
+	mut resolved_id := tc.resolve_imported_type_text_in_file(name_id, file)
+	if !flat.source_type_shape(resolved_id).has(.dotted) {
+		// A bare name can be brought into scope by a selective import
+		// (`import encoder { XML }`), which the file imports resolve too.
+		if selective_id := tc.resolve_selective_import_type_symbol_in_file_id(name_id, file) {
+			resolved_id = selective_id
+		}
+	}
+	resolved := flat.source_type_name(resolved_id)
 	short := resolved.all_after_last('.')
 	qualifier := if resolved.contains('.') { resolved.all_before_last('.') } else { '' }
 	for schema in tc.attribute_schemas[short] or { []AttributeSchema{} } {
@@ -20560,7 +20680,7 @@ fn (mut tc TypeChecker) check_struct_field_defaults(node_id flat.NodeId, node fl
 		}
 		if default_id := tc.first_child_id(field) {
 			default := tc.a.node(default_id)
-			if tc.type_has_declaration_attribute(field_type_raw, 'nocopy') {
+			if field_type_raw !is Pointer && tc.type_has_declaration_attribute(field_type_raw, 'nocopy') {
 				tc.record_error_at(.assignment_mismatch, 'cannot copy @[nocopy] struct: use a reference instead', default_id, default.pos)
 			}
 			if source_field_decl_is_mut(*field) && field_type is Map && default.kind == .ident
@@ -21630,7 +21750,7 @@ fn (tc &TypeChecker) type_declaration_name_pos(node_id flat.NodeId) token.Pos {
 fn qualify_decl_name_in_module(name string, module_name string) string {
 	if module_name == '' || module_name == 'main' || module_name == 'builtin'
 		|| name.starts_with('${module_name}.') || name.starts_with('C.')
-		|| name.starts_with('JS.') {
+		|| name.starts_with('JS.') || name.starts_with('TS.') {
 		return name
 	}
 	return '${module_name}.${name}'
@@ -23121,9 +23241,19 @@ fn (mut tc TypeChecker) check_comptime_for_source_type(id flat.NodeId, node flat
 	mut parent_id := tc.direct_parent_id(id)
 	for tc.valid_node_id(parent_id) {
 		parent := tc.a.node(parent_id)
-		if parent.kind == .comptime_for
-			&& comptime_for_declares_var_in_value(parent.value, node.typ_text()) {
-			return false
+		if parent.kind == .comptime_for {
+			if comptime_for_declares_var_in_value(parent.value, node.typ_text()) {
+				return false
+			}
+			if parts[1] == 'variants' && node.typ_text().ends_with('.typ') {
+				name := node.typ_text().all_before_last('.')
+				if comptime_for_declares_var_in_value(parent.value, name) {
+					if !parent.value.ends_with('|fields') {
+						break
+					}
+					return tc.check_comptime_field_variant_source(id, node, parent_id, name)
+				}
+			}
 		}
 		next_parent := tc.direct_parent_id(parent_id)
 		if next_parent == parent_id {
@@ -23136,14 +23266,54 @@ fn (mut tc TypeChecker) check_comptime_for_source_type(id flat.NodeId, node flat
 	} else {
 		*unalias_type(unwrap_pointer(tc.parse_type(node.typ)))
 	}
+	return tc.check_comptime_for_resolved_source(id, node, parts[1], source_type)
+}
+
+fn (mut tc TypeChecker) check_comptime_field_variant_source(id flat.NodeId, node flat.Node, owner flat.NodeId, name string) bool {
+	fields := tc.comptime_static_field_cases(tc.a.node(owner).typ)
+	for field in fields.cases {
+		source := unalias_type(unwrap_pointer(tc.parse_type(field.typ)))
+		if source is SumType || !tc.comptime_field_reaches_loop(id, owner, name, field) {
+			continue
+		}
+		if tc.check_comptime_for_resolved_source(id, node, 'variants', *source) {
+			return true
+		}
+	}
+	return false
+}
+
+// A guard on the source field can appear on either side of an intervening loop.
+fn (mut tc TypeChecker) comptime_field_reaches_loop(id flat.NodeId, owner flat.NodeId, name string, field ComptimeStaticFieldCase) bool {
+	mut child := id
+	for child != owner {
+		parent_id := tc.direct_parent_id(child)
+		if !tc.valid_node_id(parent_id) || parent_id == child {
+			break
+		}
+		parent := tc.a.node(parent_id)
+		if parent.kind == .comptime_if && comptime_text_references_var(parent.value, name) {
+			cond := tc.comptime_static_subst_field_cond(parent.value, name, field)
+			if taken := tc.comptime_static_eval_field_cond(cond) {
+				if taken != (tc.a.child(parent, 0) == child) {
+					return false
+				}
+			}
+		}
+		child = parent_id
+	}
+	return true
+}
+
+fn (mut tc TypeChecker) check_comptime_for_resolved_source(id flat.NodeId, node flat.Node, kind string, source_type Type) bool {
 	mut message := ''
-	if parts[1] == 'fields' && source_type !is Unknown && source_type !is Void
+	if kind == 'fields' && source_type !is Unknown && source_type !is Void
 		&& source_type !is Struct && source_type !is Interface {
 		message = 'iterating over .fields is supported only for structs and interfaces, and ${node.typ_text()} is neither'
-	} else if parts[1] == 'values' && source_type !is Unknown && source_type !is Void
+	} else if kind == 'values' && source_type !is Unknown && source_type !is Void
 		&& source_type !is Enum {
 		message = 'iterating over .values is supported only for enums, and ${node.typ_text()} is not an enum'
-	} else if parts[1] == 'variants' && source_type !is Unknown && source_type !is Void
+	} else if kind == 'variants' && source_type !is Unknown && source_type !is Void
 		&& source_type !is SumType {
 		message = '${flat.source_type_name(flat.source_type_syntax(source_type.source_type_id()).unqualified())} is not Sum type to use with .variants'
 	}
