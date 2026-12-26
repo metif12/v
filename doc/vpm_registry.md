@@ -243,6 +243,20 @@ registry operator through an independent channel before updating the saved pin. 
 custom registry without a pin can still provide metadata. VPM warns when it uses unverified
 data.
 
+### Registry anchors in `v.mod.lock`
+
+When `VPM_REGISTRY` is set, a project install records the registry's trust
+anchor under `registries` in `v.mod.lock`: the registry url, the pinned public
+key, the signature over the index it saw, and the sha256 of that index.
+`v install --locked` fetches the current anchor, verifies the signature, and
+refuses a project whose recorded key no longer matches, so a changed key is
+detected on another machine without depending on its local pin file.
+
+A newly published module changes the index signature and its sha256 without
+changing the key, so those two fields are recorded for inspection but are not
+treated as a mismatch. The anchor is separate from the module content hashes in
+`modules`, which still guard the installed files themselves.
+
 ## Caching
 
 `serve` computes the entity tag of the body it is about to return — the sha256 of

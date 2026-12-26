@@ -310,6 +310,36 @@ pub fn fetch_registry_index(url string) !RegistryIndex {
 	return checked.index
 }
 
+// registry_anchor_matches reports whether `current` is the anchor `recorded`
+// expected: the same registry and the same public key. A different index
+// signature is not a mismatch by itself, since the index changes whenever a
+// module is published.
+pub fn registry_anchor_matches(recorded RegistryAnchor, current RegistryAnchor) bool {
+	return recorded.url == current.url && recorded.public_key == current.public_key
+}
+
+// fetch_registry_anchor returns the current trust anchor of the registry at
+// `url`: the key this client trusts, the signature over the index it served,
+// and the hash of that index. It verifies the signature before returning, and
+// does not save a pin on disk.
+pub fn fetch_registry_anchor(url string) !RegistryAnchor {
+	body := registry_get(url, '/index.json')!
+	config := fetch_registry_config(url)!
+	key := trusted_registry_key(url, config.public_key)!
+	if key == '' {
+		return error('the registry at `${url}` is not signed.')
+	}
+	signature := json2.decode[string](registry_get(url, '/${registry_signature_file_name}')!)!
+	verify_registry_index(url, key, body, signature)!
+	remember_registry_key(url, key)!
+	return RegistryAnchor{
+		url:             url
+		public_key:      key
+		index_signature: signature
+		index_sha256:    sha256.hexhash(body)
+	}
+}
+
 struct RegistryIndexCheck {
 	index    RegistryIndex
 	verified bool

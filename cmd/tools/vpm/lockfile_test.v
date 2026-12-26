@@ -1061,6 +1061,28 @@ fn test_local_install_refuses_changed_content() {
 	assert os.read_file(lockfile_name) or { panic(err) } == locked
 }
 
+// Case: a registry trust anchor survives the lockfile roundtrip, so another
+// machine can check it without the local pin file.
+fn test_lockfile_roundtrips_registry_anchors() {
+	dir := os.join_path(test_path, 'registry_anchor_roundtrip')
+	os.mkdir_all(dir) or { panic(err) }
+	anchor := RegistryAnchor{
+		url:             'https://vpm.example.com'
+		public_key:      'abcd'
+		index_signature: 'ef01'
+		index_sha256:    '0'.repeat(64)
+	}
+	mut lf := LockFile{
+		version:    lockfile_version
+		modules:    map[string]LockedModule{}
+		registries: map[string]RegistryAnchor{}
+	}
+	lf.registries[anchor.url] = anchor
+	write_lockfile(dir, lf) or { panic(err) }
+	read := read_lockfile(dir) or { panic(err) }
+	assert read.registries[anchor.url] == anchor
+}
+
 fn test_lock_mismatch() {
 	entry := LockedModule{
 		requested: 'https://github.com/vlang/vsl'

@@ -40,11 +40,23 @@ pub:
 // from a non-default registry, the key is qualified as `name@registry:version`
 // to prevent two registries serving the same name from collapsing onto one
 // entry.
+// RegistryAnchor is the registry trust anchor a project resolved against. It
+// records the key the client trusted and the signed index it saw, so a later
+// `--locked` install can refuse a registry that changed its key.
+pub struct RegistryAnchor {
+pub:
+	url             string
+	public_key      string
+	index_signature string
+	index_sha256    string
+}
+
 pub struct LockFile {
 pub:
 	version int
 mut:
-	modules map[string]LockedModule
+	modules    map[string]LockedModule
+	registries map[string]RegistryAnchor = map[string]RegistryAnchor{}
 }
 
 // LockScope collects the resolved dependency revisions of one install run that
@@ -111,11 +123,15 @@ pub fn read_lockfile(dir string) !LockFile {
 pub fn write_lockfile(dir string, lf LockFile) ! {
 	path := lockfile_path(dir)
 	mut sorted := LockFile{
-		version: lf.version
-		modules: map[string]LockedModule{}
+		version:    lf.version
+		modules:    map[string]LockedModule{}
+		registries: map[string]RegistryAnchor{}
 	}
 	for name in lf.modules.keys().sorted() {
 		sorted.modules[name] = lf.modules[name]
+	}
+	for url in lf.registries.keys().sorted() {
+		sorted.registries[url] = lf.registries[url]
 	}
 	os.write_file(path, json2.encode(sorted, prettify: true) + '\n')!
 }
@@ -230,6 +246,21 @@ fn (mut scope LockScope) begin() {
 		exit(1)
 	}
 	scope.entries = lf.modules
+	registry := registry_url()
+	if settings.is_locked && registry != '' {
+		for url, recorded in lf.registries {
+			current := fetch_registry_anchor(url) or {
+				vpm_error('`--locked` cannot verify the registry anchor for `${url}`: ${err.msg()}')
+				exit(1)
+			}
+			if !registry_anchor_matches(recorded, current) {
+				vpm_error('the registry at `${url}` is now signed by `${current.public_key}`, but `${lockfile_name}` records `${recorded.public_key}`.',
+					details: 'If the key was rotated, verify the rotation notice and refresh the lockfile with `v install` without `--locked`.'
+				)
+				exit(1)
+			}
+		}
+	}
 }
 
 // locked_content_mismatch describes how the module at `path` differs from the
@@ -291,13 +322,24 @@ fn (mut scope LockScope) finish() {
 	}
 	lock_path := lockfile_path(scope.dir)
 	mut lf := LockFile{
-		version: lockfile_version
-		modules: map[string]LockedModule{}
+		version:    lockfile_version
+		modules:    map[string]LockedModule{}
+		registries: map[string]RegistryAnchor{}
 	}
 	if os.exists(lock_path) && !scope.complete {
 		lf = read_lockfile(scope.dir) or {
 			vpm_error(err.msg())
 			exit(1)
+		}
+	}
+	registry := registry_url()
+	if registry != '' {
+		anchor := fetch_registry_anchor(registry) or {
+			eprintln('vpm: warning: could not record the registry anchor for `${registry}`: ${err.msg()}')
+			RegistryAnchor{}
+		}
+		if anchor.url != '' {
+			lf.registries[registry] = anchor
 		}
 	}
 	for name, entry in scope.entries {

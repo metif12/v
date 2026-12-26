@@ -848,6 +848,29 @@ fn test_registry_index_verification_covers_the_served_bytes() {
 	assert !wrong_key_verified, 'a signature verified under another key'
 }
 
+// A newer signed index is expected; a different key or registry is not.
+fn test_registry_anchor_matching_ignores_a_new_index_but_not_a_new_key() {
+	recorded := RegistryAnchor{
+		url:             'https://r.invalid'
+		public_key:      'abcd'
+		index_signature: '1'
+		index_sha256:    'a'
+	}
+	assert registry_anchor_matches(recorded, RegistryAnchor{
+		...recorded
+		index_signature: '2'
+		index_sha256:    'b'
+	}), 'a republished index was treated as a changed anchor'
+	assert !registry_anchor_matches(recorded, RegistryAnchor{
+		...recorded
+		public_key: 'ef01'
+	}), 'a changed registry key matched the anchor'
+	assert !registry_anchor_matches(recorded, RegistryAnchor{
+		...recorded
+		url: 'https://other.invalid'
+	}), 'a different registry matched the anchor'
+}
+
 fn test_an_unsigned_registry_vouches_for_nothing() {
 	r := new_demo_registry()
 	assert r.signature() == '', 'an unsigned registry produced a signature'
@@ -1021,17 +1044,17 @@ fn test_signed_registry_rejects_conflicting_metadata_and_bad_first_signatures() 
 	signature := json2.encode(ed25519.sign(key, body.bytes())!.hex())
 	feed_signature := json2.encode(ed25519.sign(key, '[]'.bytes())!.hex())
 	mut source := start_source({
-		'/config.json':            config
-		'/index.json':             body
-		'/signature.sig':          signature
-		'/alpha/@v/list':          '["1.0.0"]'
-		'/alpha/@v/1.0.0.info':    json2.encode(original)
-		'/beta/@v/list':           '["1.0.0"]'
-		'/beta/@v/1.0.0.info':     json2.encode(signing_demo_info('beta', '1.0.0'))
-		'/bad/config.json':        config
-		'/bad/index.json':         body + ' '
-		'/bad/signature.sig':      signature
-		'/bad/advisories.json':    '[] '
+		'/config.json':             config
+		'/index.json':              body
+		'/signature.sig':           signature
+		'/alpha/@v/list':           '["1.0.0"]'
+		'/alpha/@v/1.0.0.info':     json2.encode(original)
+		'/beta/@v/list':            '["1.0.0"]'
+		'/beta/@v/1.0.0.info':      json2.encode(signing_demo_info('beta', '1.0.0'))
+		'/bad/config.json':         config
+		'/bad/index.json':          body + ' '
+		'/bad/signature.sig':       signature
+		'/bad/advisories.json':     '[] '
 		'/bad/advisories.json.sig': feed_signature
 	})!
 	defer { source.server.close() }
