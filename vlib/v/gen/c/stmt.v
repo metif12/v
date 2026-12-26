@@ -6994,9 +6994,6 @@ fn (mut g FlatGen) return_expr_string(node flat.Node, ret_id flat.NodeId, ret_no
 		expr_type := g.usable_expr_type(ret_id)
 		call_ret_type := g.local_fn_call_return_type(ret_id, ret_node)
 		decl_ret_type := g.declared_call_return_type(ret_id)
-		if g.cur_fn_name == 'numbers' {
-			eprintln('DBG ret kind=${ret_node.kind} val=${ret_node.value} raw=${g.tc.type_name(raw_expr_type)} expr=${g.tc.type_name(expr_type)} call=${g.tc.type_name(call_ret_type)} decl=${g.tc.type_name(decl_ret_type)} base=${g.tc.type_name(base)} opt=${g.expr_really_returns_optional(ret_id)}')
-		}
 		if g.expr_really_returns_optional(ret_id)
 			&& (g.optional_result_matches_base(raw_expr_type, base)
 				|| g.optional_result_matches_base(expr_type, base)
