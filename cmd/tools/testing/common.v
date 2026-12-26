@@ -477,12 +477,17 @@ pub mut:
 	retry_timeouts bool // retry a test that timed out, as for any other failure
 	seed           u64  // VTEST_SEED of the session; 0 when no seed was requested
 
+	// Only cache verdicts for files the workers actually ran successfully.
+	track_verdicts  bool
+	passed_verdicts map[string]bool
+
 	build_environment build_constraint.Environment // see the documentation in v.build_constraint
 	custom_defines    []string                     // for adding custom defines, known only to the individual runners
 mut:
 	benchmark_mu       &sync.Mutex = sync.new_mutex()
 	resume_dir         string
 	compiler_jobs      int
+	batch_sizes        map[string]int // the number of files of each batch, by the path of its first file
 	session_lock       testsession.Lock
 	session_cleanup_mu &sync.Mutex = sync.new_mutex()
 	// The VTMP that the session replaced; it is restored when the session ends, so that a
@@ -558,6 +563,17 @@ fn (mut ts TestSession) benchmark_fail() {
 		ts.benchmark_mu.unlock()
 	}
 	ts.benchmark.fail()
+}
+
+fn (mut ts TestSession) record_verdict_pass(file string) {
+	if !ts.track_verdicts {
+		return
+	}
+	ts.benchmark_mu.lock()
+	defer {
+		ts.benchmark_mu.unlock()
+	}
+	ts.passed_verdicts[file] = true
 }
 
 fn (mut ts TestSession) benchmark_ok() {
@@ -1088,6 +1104,7 @@ pub fn (mut ts TestSession) test_with_sources(sources map[string]string) {
 		}
 	}
 	ts.plan_unit_details(units, build_inputs.sources)
+	ts.batch_sizes = ts.unit_batch_sizes(units)
 	build_inputs.sources.clear()
 	ts.compiler_jobs = test_compiler_jobs(test_runner_cpus(runtime.nr_cpus()), njobs,
 		runtime.nr_jobs())
@@ -1234,6 +1251,26 @@ fn (mut ts TestSession) clean_up_interrupted_session() {
 fn (mut ts TestSession) prepare_worker_args() {
 	ts.worker_args = os.split_args(ts.vargs) or { panic(err) }
 	ts.batch_args = ts.worker_args.filter(it != '-silent')
+}
+
+// session_vargs_select_js_backend reports whether the session explicitly
+// targets the JS backend (`v -b js test`). Only then are JS tests compiled;
+// file-driven `*.js.v` handling alone must not opt whole sessions (including
+// `v test-self`) into compiling JS tests.
+fn session_vargs_select_js_backend(vargs string) bool {
+	args := os.split_args(vargs) or { return false }
+	for i, opt in args {
+		clean := opt.trim_space()
+		if clean in ['-b', '-backend'] && i + 1 < args.len {
+			if args[i + 1].trim_space() in ['js', 'js_node', 'js_browser'] {
+				return true
+			}
+		}
+		if clean in ['-b=js', '-backend=js', '--backend=js', '-b=js_node', '-b=js_browser'] {
+			return true
+		}
+	}
+	return false
 }
 
 fn worker_trunner(mut p pool.PoolProcessor, idx int, thread_id int) voidptr {
@@ -1388,10 +1425,12 @@ fn (mut ts TestSession) run_test_file(item string, test_id string, thread_id int
 
 	ts.benchmark_step()
 	tls_bench.step()
-	// Keep JS tests disabled for every session caller, including v test-self.
-	// Formatting and vetting still process these sources without compiling them.
+	// Keep JS tests disabled unless the session explicitly targets the JS
+	// backend (`v -b js test`). Formatting and vetting still process these
+	// sources without compiling them.
 	if produces_file_output && !ts.build_tools
-		&& (!should_be_built || abs_path in ts.skip_files || abs_path.ends_with('_test.js.v')) {
+		&& (!should_be_built || abs_path in ts.skip_files
+			|| (abs_path.ends_with('_test.js.v') && !session_vargs_select_js_backend(ts.vargs))) {
 		ts.benchmark_skip()
 		tls_bench.skip()
 		if !hide_skips {
@@ -1676,6 +1715,7 @@ fn (mut ts TestSession) run_test_file(item string, test_id string, thread_id int
 			ts.fail_test_resume(err, reproduce_cmd, mtc)
 			return pool.no_result
 		}
+		ts.record_verdict_pass(file)
 	}
 	ts.benchmark_ok()
 	tls_bench.ok()
