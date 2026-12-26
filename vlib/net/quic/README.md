@@ -28,6 +28,12 @@ the exact dependency `net.quic` needs is already proven to build and pass on
 Linux, macOS, and Windows. **Decision: P-256 ECDH is a hard dependency of
 `net.quic`.** No opt-out build flag, no reduced-interop fallback mode.
 
+## Client connection cleanup
+
+After a successful `quic.dial`, use `defer { conn.free() }` to release TLS resources even
+if the handshake stops early. To send a graceful shutdown, call `conn.close` and drive
+the connection through shutdown before freeing it.
+
 ## Stream writes
 
 `write_stream` queues data. Each poll sends chunks as flow control and congestion control
@@ -89,3 +95,16 @@ An acknowledgment can move or cancel a deadline while a callback is queued.
 The connection checks the current loss detection deadline before declaring packets
 lost or sending a probe. An early or stale callback does not advance probe backoff.
 Pending application work, including a queued close, can still produce output.
+
+## Server connections
+
+`quic.accept` starts a single connection from a client Initial. For multiple connections,
+pass datagrams and a stable peer address to `QuicListener.poll`. Drive timer deadlines with
+`QuicListener.process_timeouts`. Both APIs take monotonic nanoseconds from `time.sys_mono_now()`.
+Use `H3Conn.drive_events` with the events for each touched connection, including connections
+with no new events. This lets an existing request stream consume data from later datagrams.
+
+With `-d http3 -d use_openssl`, `http.new_h3_server` binds a UDP socket and serves requests
+through an HTTP handler. Provide a certificate chain and matching signing key, and keep
+the key alive until the server exits. Call `serve()` to drive the loop and `close()` to stop it.
+The server uses Retry by default. Server push, CONNECT and migration are unsupported.

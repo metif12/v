@@ -422,6 +422,24 @@ fn test_main_function_is_prefixed_when_declared_c_function_owns_name() {
 	assert g.fn_c_name_in_module('database', 'get_value') == 'database__get_value'
 }
 
+fn test_main_function_has_a_reserved_name_when_libc_owns_name() {
+	mut a := flat.FlatAst.new()
+	mut tc := types.TypeChecker.new(&a)
+	mut g := FlatGen.new()
+	g.a = &a
+	g.tc = &tc
+	for name in ['poll', 'time', 'recv', 'unlink', 'dup', 'nice', 'pause', 'alarm'] {
+		// A name that main does not declare can be a function of another module.
+		assert g.main_runtime_shadow_fn_c_name('main', name) == none
+		g.fn_decl_ret_types[fn_decl_module_key('main', name)] = types.Type(types.int_)
+
+		assert g.fn_c_name_in_module('main', name) == '__internal_symbol_libc_${name}'
+		assert g.main_runtime_shadow_fn_c_name('main', name) or { '' } == '__internal_symbol_libc_${name}'
+		assert g.main_runtime_shadow_fn_c_name('main', 'main.${name}') or { '' } == '__internal_symbol_libc_${name}'
+		assert g.fn_c_name_in_module('database', name) == 'database__${name}'
+	}
+}
+
 fn test_main_function_is_prefixed_when_objective_c_owns_id_name() {
 	mut a := flat.FlatAst.new()
 	mut tc := types.TypeChecker.new(&a)
@@ -554,6 +572,11 @@ fn aligned_struct_decl_c(ccompiler string, attrs string, union_decl bool) string
 	g.register_struct_decl_info_at(int(node_id), name, name, 'main', '/project/main.v', '/project/main.v', a.nodes[int(node_id)])
 	g.emit_struct(name)
 	return g.sb.str()
+}
+
+fn test_aligned_struct_decls_preserve_tinyc_alignment_with_glibc() {
+	tcc := aligned_struct_decl_c('tcc', 'aligned=64', false)
+	assert tcc.contains('} __attribute((aligned(64)));'), tcc
 }
 
 fn test_aligned_struct_decls_use_the_msvc_alignment_spelling() {

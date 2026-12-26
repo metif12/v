@@ -58,6 +58,17 @@ recursively.
 `v -stats test folder` - same, but will also produce timing reports
 about how fast each test_ function in each _test.v file ran.
 
+`v test --changed folder` - same, but only the test files whose dependency cone,
+or the test file itself, intersects the files changed since `HEAD`; use
+`--changed=base` to compare against another Git ref. The changed set covers the
+committed range, the index, the working tree and untracked files. A test file
+whose cone cannot be computed is kept, never silently skipped.
+
+`v test --cache[=dir] folder` reuses a passing verdict for the same compiler,
+flags, test and imported V sources. `--cache-refresh` discards the matching
+entries before running the tests. Only successful runs with unchanged inputs
+are stored.
+
 Each run has its own session folder, `tsession_*` in `VTMP`, and the tests get it as their `VTMP`.
 This applies to `v file_test.v` too. The folder is removed after the run, except that a failed
 `v test` keeps the files that its tests left there, without executables, objects and libraries.
@@ -122,6 +133,13 @@ calls to suite hooks, changes to the environment or working directory, reference
 arguments or `exit`, and `$if threads` run on their own. Files with native directives or exported
 symbols also run on their own because those settings affect the whole binary.
 
+The line `// vtest batch: allowed` lets a `module main` test share a binary although it changes the
+environment or the working directory, reads `os.args`, or names flags like `-nocache`. Such a test
+must put what it changes back after each of its test functions, and may not expect certain process
+arguments. It is for tests of a program that is slow to compile: those of `cmd/v` each took the
+time to compile the whole compiler. Files that use `exit`, `os.executable()`, `before_each` or
+`after_each` still run on their own.
+
 When a batch fails to compile or to run, its files run again one by one, so failures are reported
 for each file. Set `VTEST_MODULE_BATCH_SIZE` to limit the number of internal tests in a binary.
 An explicit `VTEST_BATCH_SIZE` sets the limit for test programs and also for internal
@@ -141,8 +159,10 @@ start programs.
 
 A test program that exceeds the wall limit is killed and fails. The default is 300 seconds.
 Set `VTEST_TIMEOUT` or pass `-timeout <seconds>` to change it, or use `0` to disable the limit.
-`VTEST_RUN_TIMEOUT` sets the limit when `VTEST_TIMEOUT` is unset. For a timed-out batch, the
-runner names its files, shows its last output, and runs the files one by one.
+`VTEST_RUN_TIMEOUT` sets the limit when `VTEST_TIMEOUT` is unset. A batch with several files that
+start programs gets up to three times the limit, at most 900 seconds unless the limit itself is
+longer. For a timed-out batch, the runner names its files, shows its last output, and runs the
+files one by one.
 
 `vlib/v/test_all.vsh` passes neighbouring test files of one directory to one `v test`. With
 `VTEST_FAILED_LIST=path`, `v test` writes the files that failed to `path`, one per line; the script
@@ -262,9 +282,11 @@ The macOS tray example is built as a project on macOS and excluded on other host
 
 When `VFLAGS` selects TinyCC, `v build-vbinaries` uses an installed GCC or Clang for its
 production variants. Debug variants retain TinyCC. Other compiler selections are preserved.
-The five builds run side by side, up to `VJOBS`, while their estimated memory (8 GB for a
-production build with debug information, 4 GB without, 2 GB for a debug build) stays within three
-quarters of the physical memory; on a 16 GB machine two production builds overlap.
+The four builds run side by side, up to `VJOBS`, while their estimated memory stays within three
+quarters of the physical memory. A production build is expected to use 3 GB with GCC. With other
+compilers it is 5 GB, or 9 GB with debug information. A debug build is expected to use 2 GB. So on
+a 16 GB machine all the builds overlap with GCC, but only one production build runs at a time with
+Clang or MSVC.
 
 ## Formatting tests
 

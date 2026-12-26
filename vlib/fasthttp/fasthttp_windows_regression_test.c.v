@@ -4,10 +4,12 @@ module fasthttp
 import net
 import time
 
+#define v_fasthttp_test_getsockopt(s, level, optname, optval, optlen) getsockopt((s), (level), (optname), (char*)(optval), (optlen))
 #define v_fasthttp_test_connect(s, name, namelen) connect((s), (name), (namelen))
 #define v_fasthttp_test_getsockname(s, name, namelen) getsockname((s), (name), (namelen))
 #define v_fasthttp_test_cancel_io(s, overlapped) CancelIoEx((HANDLE)(s), (overlapped))
 
+fn C.v_fasthttp_test_getsockopt(s C.SOCKET, level i32, optname i32, optval voidptr, optlen &int) int
 fn C.v_fasthttp_test_connect(s C.SOCKET, name voidptr, namelen int) int
 fn C.v_fasthttp_test_getsockname(s C.SOCKET, name voidptr, namelen &int) int
 fn C.v_fasthttp_test_cancel_io(s C.SOCKET, overlapped &C.OVERLAPPED) int
@@ -150,8 +152,10 @@ fn iocp_gc_dial_with_receive_buffer(port int, size int) !&net.TcpConn {
 	mut socket := net.new_tcp_socket(.ip)!
 	socket.set_option_int(.receive_buf_size, size)!
 	if C.v_fasthttp_test_connect(C.SOCKET(socket.handle), voidptr(&addr), int(addr.len())) != 0 {
+		// Read the error before the close, which resets it.
+		msg := wsa_error_message('connect')
 		close_socket(C.SOCKET(socket.handle))
-		return error(wsa_error_message('connect'))
+		return error(msg)
 	}
 	return &net.TcpConn{
 		sock:          socket
@@ -442,4 +446,87 @@ fn test_pending_iocp_operations_remain_reachable_during_gc() {
 		assert false, 'large-response IOCP connection did not close: ${err}'
 		return
 	}
+}
+
+fn C.GetHandleInformation(hObject voidptr, lpdwFlags voidptr) bool
+
+fn is_inheritable(fd C.SOCKET) bool {
+	mut flags := u32(0)
+	assert C.GetHandleInformation(socket_handle(fd), voidptr(&flags)), 'socket ${fd} is not valid'
+	return flags & u32(C.HANDLE_FLAG_INHERIT) != 0
+}
+
+// Child processes must not get a copy of the server's sockets: see
+// vlib/net/socket_inheritance_windows_test.c.v .
+fn test_listening_and_accepted_sockets_are_not_inheritable() ! {
+	server := &Server{
+		host:   '127.0.0.1'
+		port:   0
+		family: .ip
+	}
+	listen_fd := create_server_socket(server)!
+	defer {
+		close_socket(listen_fd)
+	}
+	assert !is_inheritable(listen_fd), 'listener'
+	mut client := net.dial_tcp('127.0.0.1:${iocp_gc_listener_port(listen_fd)!}')!
+	defer {
+		client.close() or {}
+	}
+	accepted_fd := C.v_fasthttp_accept(listen_fd)
+	assert accepted_fd != iocp_invalid_socket
+	defer {
+		close_socket(accepted_fd)
+	}
+	assert !is_inheritable(accepted_fd), 'accepted'
+}
+
+// 10048 is WSAEADDRINUSE. Closing the failed socket resets the last WSA error,
+// so the message has to be built before the close.
+fn test_bind_failure_reports_the_wsa_error() ! {
+	mut taken := net.listen_tcp(.ip, '127.0.0.1:0')!
+	defer {
+		taken.close() or {}
+	}
+	server := &Server{
+		host:   '127.0.0.1'
+		port:   taken.addr()!.port()!
+		family: .ip
+	}
+	if fd := create_server_socket(server) {
+		close_socket(fd)
+		assert false, 'a port that is already listening was bound again'
+	} else {
+		assert err.msg() == 'bind failed with WSA error 10048'
+	}
+}
+
+// Windows keeps the IPV6_V6ONLY option on an IPv4 socket too, where it starts as 1.
+fn test_ip4_listener_does_not_get_the_dual_stack_option() ! {
+	server := &Server{
+		host:   '127.0.0.1'
+		port:   0
+		family: .ip
+	}
+	listen_fd := create_server_socket(server)!
+	defer {
+		close_socket(listen_fd)
+	}
+	mut ipv6_only := i32(-1)
+	mut len := int(sizeof(i32))
+	assert C.v_fasthttp_test_getsockopt(listen_fd, C.IPPROTO_IPV6, C.IPV6_V6ONLY, &ipv6_only, &len) == 0
+	assert ipv6_only == 1
+}
+
+// 10061 is WSAECONNREFUSED: nothing listens on the port once `taken` is closed.
+fn test_dial_helper_reports_the_wsa_error_code() ! {
+	mut taken := net.listen_tcp(.ip, '127.0.0.1:0')!
+	port := int(taken.addr()!.port()!)
+	taken.close()!
+	mut conn := iocp_gc_dial_with_receive_buffer(port, 4096) or {
+		assert err.msg() == 'connect failed with WSA error 10061'
+		return
+	}
+	conn.close() or {}
+	assert false, 'connected to port ${port}, where nothing listens'
 }

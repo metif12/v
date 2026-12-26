@@ -19,22 +19,6 @@ fn implicit_output_test_root() !string {
 }
 
 fn implicit_output_compile(args []string) os.Result {
-	old_vflags := os.getenv_opt('VFLAGS')
-	old_vosargs := os.getenv_opt('VOSARGS')
-	os.unsetenv('VFLAGS')
-	os.unsetenv('VOSARGS')
-	defer {
-		if value := old_vflags {
-			os.setenv('VFLAGS', value, true)
-		} else {
-			os.unsetenv('VFLAGS')
-		}
-		if value := old_vosargs {
-			os.setenv('VOSARGS', value, true)
-		} else {
-			os.unsetenv('VOSARGS')
-		}
-	}
 	vexe := @VEXE
 	// Use the host C compiler, not a bundled TinyCC or a compatibility retry.
 	cc := $if windows { 'gcc' } $else { 'cc' }
@@ -52,7 +36,11 @@ fn implicit_output_compile(args []string) os.Result {
 		}
 	}
 	command << args
-	return cmdexec.run_with_timeout(vexe, command, 120_000)
+	result, _ := cmdexec.run_merged_timed_with_env(vexe, command, 120_000, {
+		'VFLAGS':  ''
+		'VOSARGS': ''
+	}, true)
+	return result
 }
 
 fn implicit_output_binary(source string) string {
@@ -139,7 +127,7 @@ fn test_default_output_for_project_directory_avoids_child_directory_collision() 
 	assert !os.exists(expected)
 }
 
-fn test_compiling_extensionless_input_preserves_source_and_existing_run_output() {
+fn test_extensionless_inputs_preserve_sources_and_manage_outputs() {
 	root := implicit_output_test_root()!
 	defer {
 		os.rmdir_all(root) or { panic(err) }
@@ -147,7 +135,25 @@ fn test_compiling_extensionless_input_preserves_source_and_existing_run_output()
 	source := os.join_path(root, 'compile me')
 	output := implicit_output_binary(source)
 	os.write_file(source, implicit_output_source)!
-	build := implicit_output_compile([source])
+	// Match the mktemp-style input used by the Termux OS probe.
+	temporary := os.join_path(root, 'tmp.abcdef')
+	temp_output := implicit_output_binary(temporary)
+	os.write_file(temporary, implicit_output_source)!
+	script := os.join_path(root, 'script')
+	chosen := os.join_path(root, 'chosen output' + $if windows { '.exe' } $else { '' })
+	os.write_file(script, implicit_output_source)!
+	bad_source := os.join_path(root, 'broken')
+	bad_text := 'fn main() { unknown_implicit_output_function() }\n'
+	os.write_file(bad_source, bad_text)!
+
+	build_job := spawn implicit_output_compile([source])
+	temp_job := spawn implicit_output_compile(['run', temporary])
+	explicit_job := spawn implicit_output_compile(['-o', chosen, 'run', script])
+	failed := implicit_output_compile([bad_source])
+	build := build_job.wait()
+	temp_run := temp_job.wait()
+	explicit_run := explicit_job.wait()
+
 	assert build.exit_code == 0, build.output
 	assert os.read_file(source)! == implicit_output_source
 	assert os.is_file(output), build.output
@@ -160,44 +166,19 @@ fn test_compiling_extensionless_input_preserves_source_and_existing_run_output()
 	assert rerun.output.contains('IMPLICIT_OUTPUT_RAN'), rerun.output
 	assert os.is_file(output)
 	assert os.read_file(source)! == implicit_output_source
-}
 
-fn test_running_temporary_input_preserves_source_and_cleans_implicit_output() {
-	root := implicit_output_test_root()!
-	defer {
-		os.rmdir_all(root) or { panic(err) }
-	}
-	// Match the mktemp-style input used by the Termux OS probe.
-	source := os.join_path(root, 'tmp.abcdef')
-	output := implicit_output_binary(source)
-	os.write_file(source, implicit_output_source)!
-	run := implicit_output_compile(['run', source])
-	assert run.exit_code == 37, run.output
-	assert run.output.contains('IMPLICIT_OUTPUT_RAN'), run.output
-	assert os.read_file(source)! == implicit_output_source
-	assert !os.exists(output)
-	assert !os.exists(output + '.c')
-}
+	assert temp_run.exit_code == 37, temp_run.output
+	assert temp_run.output.contains('IMPLICIT_OUTPUT_RAN'), temp_run.output
+	assert os.read_file(temporary)! == implicit_output_source
+	assert !os.exists(temp_output)
+	assert !os.exists(temp_output + '.c')
 
-fn test_explicit_output_and_failed_compilation_preserve_extensionless_source() {
-	root := implicit_output_test_root()!
-	defer {
-		os.rmdir_all(root) or { panic(err) }
-	}
-	source := os.join_path(root, 'script')
-	output := os.join_path(root, 'chosen output' + $if windows { '.exe' } $else { '' })
-	os.write_file(source, implicit_output_source)!
-	run := implicit_output_compile(['-o', output, 'run', source])
-	assert run.exit_code == 37, run.output
-	assert run.output.contains('IMPLICIT_OUTPUT_RAN'), run.output
-	assert os.is_file(output)
-	assert !os.exists(implicit_output_binary(source))
-	assert os.read_file(source)! == implicit_output_source
+	assert explicit_run.exit_code == 37, explicit_run.output
+	assert explicit_run.output.contains('IMPLICIT_OUTPUT_RAN'), explicit_run.output
+	assert os.is_file(chosen)
+	assert !os.exists(implicit_output_binary(script))
+	assert os.read_file(script)! == implicit_output_source
 
-	bad_source := os.join_path(root, 'broken')
-	bad_text := 'fn main() { unknown_implicit_output_function() }\n'
-	os.write_file(bad_source, bad_text)!
-	failed := implicit_output_compile([bad_source])
 	assert failed.exit_code != 0, failed.output
 	assert failed.output.contains('unknown_implicit_output_function'), failed.output
 	assert os.read_file(bad_source)! == bad_text
@@ -969,7 +950,7 @@ fn test_scoped_type_metadata_preserves_generic_interface_parameters() {
 	scope := prealloc_scope_begin_for_v3()
 	tc.interface_generic_params[flat.source_type_id('Store'.clone())] = types.generic_param_ids(['T'.clone()])
 	prealloc_scope_leave_for_v3(scope)
-	promote_scoped_type_metadata(mut tc)
+	promote_scoped_type_metadata(mut tc, mut a)
 	params := tc.interface_generic_params[flat.source_type_id('Store')]
 	assert !scoped_value_owned(scope, params.data)
 	assert params == [flat.source_type_id('T')]
@@ -1061,7 +1042,7 @@ fn js_test_skip_root() !string {
 	return root
 }
 
-fn test_js_test_selection_is_disabled_on_every_target() {
+fn test_js_test_selection_follows_the_backend() {
 	root := js_test_skip_root()!
 	defer {
 		os.rmdir_all(root) or { panic(err) }
@@ -1077,12 +1058,15 @@ fn test_js_test_selection_is_disabled_on_every_target() {
 		arch := if target_os == 'wasm32_emscripten' { 'wasm32' } else { 'amd64' }
 		target := pref.target_from(target_os, arch)!
 		for backend in ['c', 'fastc', 'arm64', 'wasm', 'eval', 'js'] {
-			assert !pref.is_test_file_for_backend(js_test, backend)
-			assert !pref.is_test_file_for_platform(js_test, backend, target)
-			assert pref.get_test_v_files_from_dir_for_target(root, [], backend, target) == [native_test]
+			// The JS backend selects JS tests; every other backend skips them.
+			is_js := backend == 'js'
+			assert pref.is_test_file_for_backend(js_test, backend) == is_js
+			assert pref.is_test_file_for_platform(js_test, backend, target) == is_js
+			expected := if is_js { [js_test, native_test] } else { [native_test] }
+			assert pref.get_test_v_files_from_dir_for_target(root, [], backend, target) == expected
 			for is_test_command in [false, true] {
 				assert v_direct_test_input_is_incompatible(is_test_command, js_test, backend,
-					target, 'clang', false, [])
+					target, 'clang', false, []) == !is_js
 			}
 			assert !v_direct_test_input_is_incompatible(false, native_test, backend, target,
 				'clang', false, [])
@@ -1125,8 +1109,10 @@ fn test_direct_js_test_commands_skip_before_parsing() {
 	vexe := @VEXE
 	cc := $if windows { 'gcc' } $else { 'cc' }
 	for backend in ['c', 'js'] {
-		// The explicit JS backend returns before the normal backend test filter.
-		// `test` is covered by vtest_test.v, since the launcher dispatches it to vtest.
+		is_js := backend == 'js'
+		// The JS backend parses JS test files; other backends skip them before
+		// parsing. `test` is covered by vtest_test.v, since the launcher
+		// dispatches it to vtest.
 		for command in ['', 'run'] {
 			mut args := ['-no-retry-compilation', '-nocache', '-cc', cc, '-b', backend]
 			if command.len > 0 {
@@ -1134,24 +1120,32 @@ fn test_direct_js_test_commands_skip_before_parsing() {
 			}
 			args << source
 			result := cmdexec.run_with_timeout(vexe, args, 120_000)
-			assert result.exit_code == 0, result.output
-			assert result.output.trim_space() == 'SKIP ${source}', result.output
+			if is_js {
+				// The deliberately invalid source is a compile error for js.
+				assert result.exit_code != 0, result.output
+			} else {
+				assert result.exit_code == 0, result.output
+				assert result.output.trim_space() == 'SKIP ${source}', result.output
+			}
 		}
 		quiet := cmdexec.run_with_timeout(vexe, ['-no-retry-compilation', '-silent', '-cc', cc,
 			'-b', backend, source], 120_000)
-		assert quiet.exit_code == 0, quiet.output
-		assert quiet.output == '', quiet.output
+		if is_js {
+			assert quiet.exit_code != 0, quiet.output
+		} else {
+			assert quiet.exit_code == 0, quiet.output
+			assert quiet.output == '', quiet.output
+		}
 	}
 	// Match the command emitted by testing.TestSession, including an output path.
 	output := os.join_path(root, 'unexpected.js')
 	result := cmdexec.run_with_timeout(vexe, ['-no-retry-compilation', '-skip-running', '-b', 'js',
 		'-o', output, source], 120_000)
-	assert result.exit_code == 0, result.output
-	assert result.output.trim_space() == 'SKIP ${source}', result.output
+	assert result.exit_code != 0, result.output
 	assert !os.exists(output)
 	assert !os.exists(source[..source.len - 2])
 	assert !os.exists(source[..source.len - 2] + '.js')
-	// Do not disable the limited compatibility generator for non-test programs.
+	// A plain program still compiles to JavaScript.
 	program := os.join_path(root, 'literal.v')
 	os.write_file(program, "fn main() { println('still supported') }\n")!
 	compiled := cmdexec.run_with_timeout(vexe, ['-no-retry-compilation', '-b', 'js', '-o', output,

@@ -60,6 +60,9 @@ const return_buffer_home = 56
 // An adjacent arithmetic instruction or comparison extends this operand.
 const extended_operand_home = 57
 
+// A local whose address may be replaced by the key's existing spill.
+const lookup_key_home = 58
+
 // A float value's home is d8-d15, recorded above the integer register numbers.
 const float_home_base = 64
 
@@ -187,14 +190,6 @@ struct RaLink {
 	pos   int
 	next  int
 	block int
-}
-
-// RaActive is an interval that currently holds a register.
-struct RaActive {
-	uses  int
-	value int
-	end   int
-	reg   int
 }
 
 // CopyLink is a node of the per-destination lists of lowered phi copies.
@@ -493,6 +488,22 @@ fn (mut g Gen) regalloc_mark_crossing(index int) {
 	}
 }
 
+// A lookup borrows its key only for the duration of the call. Only the
+// key qualifies since map__get may return the fallback pointer.
+fn (g &Gen) lookup_key_local(ids []ssa.ValueID, i int) bool {
+	if i + 2 >= ids.len { return false }
+	local := ids[i]
+	v := g.m.values[ids[i + 2]]
+	if v.kind != .instruction { return false }
+	call := g.m.instrs[v.index]
+	if call.op != .call || call.operands.len < 3 || call.operands[2] != local {
+		return false
+	}
+	ref := g.m.values[call.operands[0]]
+	return ref.kind == .func_ref && ref.name in ['map__get', 'map__get_check', 'map__get_key_check',
+		'map__exists', 'v_map_find']
+}
+
 // regalloc_function assigns registers for one function and returns how many
 // callee-saved pairs its prologue must save. The per-value and per-block tables
 // are arrays reused across functions: this runs once per function of the
@@ -591,6 +602,12 @@ fn (mut g Gen) regalloc_function(func &ssa.Function) int {
 				g.ra_value_block[int(val_id) - g.slot_value_base] = bi
 				g.regalloc_add_interval(val_id, pos)
 				g.ra_list[g.ra_list.len - 1].folded_home = folded_copy_home
+			} else if instr.op == .alloca && instr.operands.len == 0
+				&& g.lookup_key_local(g.m.blocks[blk_id].instrs, vi) {
+				// SSA use lists are released before emission. Count references during
+				// the normal operand scan without allocating a register for the address.
+				g.regalloc_add_interval(val_id, pos)
+				g.ra_list[g.ra_list.len - 1].folded_home = lookup_key_home
 			} else if g.regalloc_eligible(val_id, instr) {
 				g.ra_value_block[int(val_id) - g.slot_value_base] = bi
 				g.regalloc_add_interval(val_id, pos)
@@ -634,6 +651,7 @@ fn (mut g Gen) regalloc_function(func &ssa.Function) int {
 		} else {
 			g.ra_block_last[bi] + 1
 		}
+		g.ra_incoming_end[bi] = entry_prefix
 		for val_id in g.m.blocks[blk_id].instrs {
 			val := g.m.values[val_id]
 			if val.kind == .instruction {
@@ -810,20 +828,25 @@ fn (mut g Gen) regalloc_function(func &ssa.Function) int {
 		last_read := 2 * iv.end + int(iv.crosses)
 		range_clobber_free := !starts_at_clobber && (clobber == g.ra_clobbers.len || last_read <= g.ra_clobbers[clobber])
 		if range_clobber_free || iv.clobber_free {
+			// After a clobber, any parameter still needed must already have
+			// a separate home. Only use the defining block's limit for local
+			// intervals, since a widened interval may cover another path.
+			bi := g.ra_value_block[iv.value - g.slot_value_base]
+			released := !iv.crosses && iv.start >= g.ra_incoming_end[bi]
+			first_arg := if released { 1 } else { first_free_arg }
 			// A direct call reads scalar arguments in ABI order. Place the
 			// last use in its destination if no earlier argument can overwrite it.
 			if !iv.crosses && clobber < g.ra_clobbers.len && last_read == g.ra_clobbers[clobber] {
-				bi := g.ra_value_block[iv.value - g.slot_value_base]
 				ids := g.m.blocks[func.blocks[bi]].instrs
 				call := g.m.instrs[g.m.values[ids[iv.end - g.ra_block_first[bi]]].index]
 				arg := g.scalar_call_register(call, iv.value)
 				// x0 is reserved between calls. An incoming parameter can
 				// still own it until the last instruction before the call.
-				if arg == 0 && (!retained_x0 || iv.start + 1 == iv.end) {
+				if arg == 0 && (!retained_x0 || released || iv.start + 1 == iv.end) {
 					g.regalloc_assign_home(iv.value, 1, 0)
 					continue
 				}
-				if arg >= first_free_arg && busy_until[11 - arg] <= iv.start {
+				if arg >= first_arg && busy_until[11 - arg] <= iv.start {
 					g.regalloc_assign_home(iv.value, arg + 1, 0)
 					busy_until[11 - arg] = iv.end
 					continue
@@ -833,7 +856,7 @@ fn (mut g Gen) regalloc_function(func &ssa.Function) int {
 			for i in 0 .. busy_until.len {
 				// x7 down to x1, encoded as 8 down to 2. A last use at
 				// a call can overlap an earlier argument register write.
-				if i >= 4 && (!range_clobber_free || 11 - i < first_free_arg || (clobber < g.ra_clobbers.len
+				if i >= 4 && (!range_clobber_free || 11 - i < first_arg || (clobber < g.ra_clobbers.len
 					&& 2 * iv.end == g.ra_clobbers[clobber])) {
 					break
 				}
@@ -1293,8 +1316,10 @@ fn (mut g Gen) regalloc_scan_operands(instr ssa.Instruction, pos int, bi int, in
 				arg := g.m.values[operand]
 				if arg.kind == .argument && arg.index >= 0 && arg.index < g.param_uses.len {
 					g.param_uses[arg.index].count++
-					// Initial stores may share the prologue spill with a local.
-					if instr.op == .store && i == 0 {
+					// A field cannot share the parameter spill like a whole
+					// local can. Read the incoming register directly if still live.
+					if instr.op == .store && i == 0 && instr.operands.len == 2
+						&& !g.is_local_field(instr.operands[1]) {
 						g.param_uses[arg.index].stored = true
 					}
 					if !incoming_live || instr.op == .phi || g.param_uses[arg.index].stored {
@@ -1305,6 +1330,7 @@ fn (mut g Gen) regalloc_scan_operands(instr ssa.Instruction, pos int, bi int, in
 			continue
 		}
 		g.ra_list[index].uses++
+		if g.ra_list[index].folded_home == lookup_key_home { continue }
 		address_use := (instr.op == .load && i == 0) || (instr.op == .store && i == 1
 			&& instr.operands[0] != operand_id)
 		if address_use && !incoming_live { g.ra_list[index].after_clobber = true }
@@ -1422,6 +1448,7 @@ fn (mut g Gen) ensure_regalloc_tables(func &ssa.Function) {
 		new_len := arm64_max_int(func.blocks.len, arm64_max_int(16, g.ra_block_first.len * 2))
 		g.ra_block_first = []int{len: new_len}
 		g.ra_block_last = []int{len: new_len}
+		g.ra_incoming_end = []int{len: new_len}
 		g.ra_clobber_start = []int{len: new_len + 1}
 		g.ra_pred_start = []int{len: new_len + 1}
 		g.ra_live_stamp = []int{len: new_len}
@@ -1608,63 +1635,22 @@ fn (mut g Gen) regalloc_assign_home(val_id int, reg int, home_base int) {
 // linear_scan hands out x19-x28 by interval start, spilling the least used
 // interval first. Break ties by spilling the one ending furthest away.
 fn (mut g Gen) linear_scan(intervals []LiveInterval, first_reg int, last_reg int, home_base int) int {
-	mut free_regs := [32]int{}
-	mut free_len := 0
-	for reg := last_reg; reg >= first_reg; reg-- {
-		free_regs[free_len] = reg
-		free_len++
-	}
-	mut active := [32]RaActive{}
-	mut active_len := 0
+	mut scan := ssa.new_register_scan(last_reg - first_reg + 1)
 	mut highest := 0
 	for iv in intervals {
-		mut i := 0
-		for i < active_len {
-			if active[i].end <= iv.start {
-				free_regs[free_len] = active[i].reg
-				free_len++
-				for j in i .. active_len - 1 {
-					active[j] = active[j + 1]
-				}
-				active_len--
-			} else {
-				i++
-			}
-		}
-		if free_len > 0 {
-			free_len--
-			reg := free_regs[free_len]
-			g.regalloc_assign_home(iv.value, reg, home_base)
-			highest = arm64_max_int(highest, reg)
-			active[active_len] = RaActive{
-				uses:  iv.uses
-				value: iv.value
-				end:   iv.end
-				reg:   reg
-			}
-			active_len++
+		slot, victim := scan.allocate(iv.value, iv.start, iv.end, iv.uses)
+		if slot < 0 {
 			continue
 		}
-		mut furthest := 0
-		for j in 0 .. active_len {
-			if active[j].uses < active[furthest].uses || (active[j].uses == active[furthest].uses && active[j].end > active[furthest].end) {
-				furthest = j
-			}
-		}
-		if active[furthest].uses < iv.uses || (active[furthest].uses == iv.uses && active[furthest].end > iv.end) {
+		if victim >= 0 {
 			if g.regalloc_stats_enabled {
 				g.regalloc_stats[g.cur_func_index].evictions++
 			}
-			victim := active[furthest]
-			g.value_homes[victim.value - g.slot_value_base] = 0
-			g.regalloc_assign_home(iv.value, victim.reg, home_base)
-			active[furthest] = RaActive{
-				uses:  iv.uses
-				value: iv.value
-				end:   iv.end
-				reg:   victim.reg
-			}
+			g.value_homes[victim - g.slot_value_base] = 0
 		}
+		reg := first_reg + slot
+		g.regalloc_assign_home(iv.value, reg, home_base)
+		highest = arm64_max_int(highest, reg)
 	}
 	if highest == 0 {
 		return 0
@@ -1791,6 +1777,10 @@ fn (mut g Gen) emit_restore_callee_pairs() {
 	}
 	if post {
 		g.emit32(asm_ldp_pair_post(Reg(20 + 2 * count), Reg(19 + 2 * count), i32(2 * pairs)))
+	} else if g.stack_size >= 4096 {
+		// FP still points at the saved frame record. MOV SP, FP avoids
+		// materializing the frame size on each return path.
+		g.emit32(asm_add_imm(sp, fp, 0))
 	} else if g.stack_size > 0 {
 		g.emit_add_sp(g.stack_size)
 	}

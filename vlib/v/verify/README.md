@@ -64,7 +64,13 @@ their length.
 `mut` struct and scalar array parameters are mutable locals of the callee's proof; the
 caller's variable gets a fresh value after the call. Strings and scalar arrays can be
 returned; callers receive a fresh sequence. `for c in s` visits a string's bytes. String
-slices are checked and read the same bytes; array slices are skipped.
+slices are checked and read the same bytes. Checked slices of fixed scalar arrays
+copy the selected elements. A dynamic array slice stored in a local keeps its
+length, but its elements are unknown because the buffer can be shared.
+For integer and Boolean arrays, the verifier checks `in`, `!in`, `contains`, `index`
+and `last_index` using built-in equality.
+It compares every element for arrays bounded by 16 elements. Otherwise it models a match
+with a symbolic index and uses observed reads and writes to constrain the search.
 C headers, inserted C, link flags, raw C conditionals and macros that cannot
 rename V-emitted identifiers are trusted toolchain inputs; other macros, `#pragma` and
 unknown directives block the module.
@@ -76,7 +82,8 @@ fields, omitted trailing arguments, variadic tails and explicit non-scalar gener
 `decode[Config](s)` are matched to the declared signature. `SourceFile` inputs
 with `signatures_only: true`, such as the builtin module, only supply these signatures.
 
-`prepare_c_translation(file, source)` models one unsigned bitwise function. Type-check
+`prepare_c_translation(file, source)` models one unsigned expression using bitwise
+operators, addition, subtraction and multiplication. Type-check
 the same snapshot and pass the complete function printed by the standard C backend
 to `translation.obligation(emitted)`. Solve the resulting obligation to check expression
 equivalence. The CLI handles these steps with `v verify --check-c-backend mix.v`.
@@ -113,9 +120,21 @@ The solver executable is a trusted part of the verification process.
 For multiple queries, use `mut solver := new_solver(config)!` and `solver.check(obligation)!`.
 This reuses solver identity work for an optional `cache_dir`. Keep the solver installation
 stable throughout the session; a new session hashes executable bytes and its reported version.
-Only exact successful UNSAT proof queries are cached. Feasibility queries, counterexamples,
-unknown answers, and failures are never cached. Cache contents are trusted local artifacts,
+By default only exact successful UNSAT proof queries are cached. With `incremental: true`
+the cache also stores successful SAT feasibility answers separately. Counterexamples,
+unknown answers and failures are never cached. Cache contents are trusted local artifacts,
 not independently checked certificates. `CheckResult.cached` reports a cache hit.
+
+Pass `requirements` to `generate_selected` to check effects across the dependency closure.
+Use `replay: true` to collect metadata for `CheckResult.replay_statement`. Enable `suggest`
+in the solver configuration to probe open holes. `finite_certificate` checks small finite
+queries independently. See [formal verification](../../../doc/formal_verification.md)
+for scope, trust assumptions and CLI examples.
+
+Use `Selection.against` with `only` for positional comparison of two scalar functions.
+The caller must type-check both snapshots. `Selection.infer_contracts` produces candidate
+edits for one function. `apply_edits` checks ranges and original bytes. Recheck the edited
+source before using it. The CLI performs both checks with `--infer-contracts` and `--repair`.
 
 Run the tests from the repository root:
 

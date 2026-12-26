@@ -351,14 +351,13 @@ fn win32_path_normalization_changes_target(path string) bool {
 	return false
 }
 
-// windows_extended_path returns `path` with the Win32 extended-length prefix
-// (`\\?\` for drive paths, `\\?\UNC\` for UNC paths), which bypasses the
-// MAX_PATH limit even when long paths are disabled in the OS. Forward slashes
-// are spelled as backslashes, which the prefixed form requires. Already
-// extended (`\\?\`, `\\.\`) paths, paths the prefix cannot spell
-// (relative, drive-relative, rooted without a drive), and paths whose meaning
-// would change without Win32 normalization, are returned unchanged.
-fn windows_extended_path(path string) string {
+// windows_extended_path returns `path` in the Win32 extended-length (`\\?\`) form, which
+// is not held to MAX_PATH. Through it the items below are reached whose names end in a
+// dot or a space and, on a local drive, those with the name of a device, such as `NUL`;
+// a share may refuse these. Not every path is given that form, and one that is not comes
+// back as it was, so check for the prefix before relying on it. It is only available on
+// Windows.
+pub fn windows_extended_path(path string) string {
 	if win32_path_normalization_changes_target(path) {
 		return path
 	}
@@ -1318,24 +1317,33 @@ pub fn get_file_handle(path string) HANDLE {
 // Ref - https://docs.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-getmodulefilenamea
 // get_module_filename retrieves the fully qualified path for the file that contains the specified module.
 // The module must have been loaded by the current process.
+// `handle` is a module handle (HMODULE), not a file handle; for a file handle,
+// GetFinalPathNameByHandleW is the right API.
 pub fn get_module_filename(handle HANDLE) !string {
-	unsafe {
-		mut sz := 4096 // Optimized length
-		mut buf := &u16(malloc_noscan(4096))
-		for {
-			status := int(C.GetModuleFileNameW(handle, voidptr(&buf), sz))
-			match status {
-				success {
-					return string_from_wide2(buf, sz)
-				}
-				else {
-					// Must handled with GetLastError and converted by FormatMessageW
-					return error('Cannot get file name from handle')
-				}
-			}
-		}
+	mut sz := 4096 // UTF-16 code units; enough for every usual module path
+	mut buf := unsafe { &u16(malloc_noscan(sz * int(sizeof(u16)))) }
+	defer {
+		// buf may have been replaced below, so this frees its final value.
+		unsafe { free(buf) }
 	}
-	panic('this should be unreachable') // TODO: remove unreachable after loop
+	for {
+		// Unlike most Win32 calls, GetModuleFileNameW returns the number of
+		// UTF-16 code units copied, and 0 only on failure. A result equal to sz
+		// means the name did not fit: it was truncated to the buffer size.
+		status := int(C.GetModuleFileNameW(handle, voidptr(buf), u32(sz)))
+		if status == 0 {
+			code := int(C.GetLastError())
+			return error_win32(code: code)
+		}
+		if status < sz {
+			return unsafe { string_from_wide2(buf, status) }
+		}
+		new_sz := sz * 2
+		buf = unsafe {
+			&u16(realloc_data(&u8(buf), sz * int(sizeof(u16)), new_sz * int(sizeof(u16))))
+		}
+		sz = new_sz
+	}
 }
 
 // Ref - https://docs.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-FormatMessageWa#parameters
@@ -1619,10 +1627,75 @@ pub fn symlink(origin string, target string) ! {
 	return error('could not symlink')
 }
 
-// readlink reads the target of a symbolic link.
-// TODO: implement this for windows too.
+const readlink_fsctl_get_reparse_point = u32(0x000900A8)
+const readlink_io_reparse_tag_symlink = u32(0xA000000C)
+const readlink_io_reparse_tag_mount_point = u32(0xA0000003)
+const readlink_reparse_buffer_size = 16384
+
+fn C.DeviceIoControl(handle voidptr, code u32, in_buf voidptr, in_len u32, out_buf voidptr, out_len u32, returned &C.DWORD, overlapped voidptr) bool
+
+fn readlink_u16(buf []u8, offset int) u16 {
+	return u16(buf[offset]) | u16(buf[offset + 1]) << 8
+}
+
+// readlink reads the target of a symbolic link or a directory junction.
+// Absolute targets are returned in the Win32 extended-length form `\\?\C:\...`,
+// matching Python's os.readlink(); relative targets are returned unchanged.
+@[manualfree]
 pub fn readlink(path string) !string {
-	return error('${@METHOD} not yet supported on windows')
+	w_path := path.to_wide()
+	// to_wide allocates a buffer that nothing else holds, so it is freed here.
+	defer { unsafe { free(w_path) } }
+	// FILE_FLAG_OPEN_REPARSE_POINT opens the link itself, and
+	// FILE_FLAG_BACKUP_SEMANTICS allows opening a directory junction.
+	handle := C.CreateFileW(w_path, 0, 0, unsafe { nil }, u32(C.OPEN_EXISTING),
+		u32(C.FILE_FLAG_OPEN_REPARSE_POINT) | u32(C.FILE_FLAG_BACKUP_SEMANTICS),
+		unsafe { nil })
+	if handle == invalid_handle_value {
+		return error_win32(code: int(C.GetLastError()))
+	}
+	defer { C.CloseHandle(handle) }
+	mut buf := []u8{len: readlink_reparse_buffer_size}
+	defer {
+		unsafe { buf.free() }
+	}
+	mut returned := C.DWORD(0)
+	ok := C.DeviceIoControl(handle, readlink_fsctl_get_reparse_point, unsafe { nil }, 0,
+		voidptr(buf.data), u32(buf.len), &returned, unsafe { nil })
+	if !ok {
+		return error_win32(code: int(C.GetLastError()))
+	}
+	// REPARSE_DATA_BUFFER starts with ReparseTag (4), ReparseDataLength (2),
+	// Reserved (2), then SubstituteNameOffset/Length and PrintNameOffset/Length.
+	// Symbolic links add a 4-byte Flags field before PathBuffer; mount points
+	// (junctions) do not.
+	if returned < 16 {
+		return error('os.readlink: reparse data too short for "${path}"')
+	}
+	tag := u32(buf[0]) | u32(buf[1]) << 8 | u32(buf[2]) << 16 | u32(buf[3]) << 24
+	path_base := if tag == readlink_io_reparse_tag_symlink {
+		20
+	} else if tag == readlink_io_reparse_tag_mount_point {
+		16
+	} else {
+		return error_with_code('os.readlink: "${path}" is not a symbolic link or junction', 22)
+	}
+	if returned < path_base {
+		return error('os.readlink: reparse data too short for "${path}"')
+	}
+	sub_offset := path_base + int(readlink_u16(buf, 8))
+	sub_len := int(readlink_u16(buf, 10))
+	if sub_offset % 2 != 0 || sub_len % 2 != 0 || sub_offset + sub_len > int(returned) {
+		return error('os.readlink: invalid reparse data for "${path}"')
+	}
+	wide := unsafe { &u16(&u8(buf.data) + sub_offset) }
+	// An absolute target starts with the NT `\??\` prefix; turn it into the
+	// Win32 extended-length prefix `\\?\` so the result is a usable path.
+	if sub_len >= 8 && unsafe { wide[0] } == 92 && unsafe { wide[1] } == 63
+		&& unsafe { wide[2] } == 63 && unsafe { wide[3] } == 92 {
+		unsafe { wide[1] = 92 }
+	}
+	return unsafe { string_from_wide2(wide, sub_len / 2) }
 }
 
 // link creates a hard link and preserves the Win32 error code on failure.
@@ -1877,8 +1950,9 @@ pub fn posix_set_permission_bit(path_s string, mode u32, enable bool) {
 
 fn C.GetLongPathName(short_path &u16, long_path &u16, long_path_bufsize u32) u32
 
-// get_long_path has no meaning for *nix, but has for windows, where `c:\folder\some~1` for example
-// can be the equivalent of `c:\folder\some spa ces`. On *nix, it just returns a copy of the input path.
+// get_long_path expands the 8.3 short form of a path into its long form, so that
+// `c:\folder\some~1` becomes e.g. `c:\folder\some spa ces`. A path without `~` is
+// returned as a copy of the input.
 fn get_long_path(path string) !string {
 	if !path.contains('~') {
 		return path.clone()

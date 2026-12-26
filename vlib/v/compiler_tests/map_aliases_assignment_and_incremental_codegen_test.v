@@ -118,6 +118,24 @@ fn main() {
 	copy["new"] = Row{cells: [2]}
 }
 '
+		'alias_delete':       '
+type Rows = map[string]Row
+
+fn borrowed_rows(source Rows) Rows {
+	return source
+}
+
+fn (mut m Rows) delete(other Rows) {
+	m = borrowed_rows(other)
+}
+
+fn main() {
+	source := Rows({"old": Row{cells: [1]}})
+	mut copy := source.clone()
+	copy.delete(source)
+	copy["new"] = Row{cells: [2]}
+}
+'
 		'user_clone':         '
 struct Holder {
 	values map[string]Row
@@ -695,19 +713,22 @@ fn main() {
 	println(m['a'].items[0].task.id)
 }
 ")!
-	for mode in ['', '-nocache', '-no-parallel'] {
-		output := os.join_path(root, 'app')
-		mut args := [@VEXE, '-o', output]
-		if mode != '' {
-			args << mode
-		}
-		args << source
-		result := os.exec(args)
-		assert result.exit_code == 0, result.output
-		run := os.exec([output])
-		assert run.exit_code == 0, run.output
-		assert run.output.trim_space() == 't1', run.output
-	}
+	output := os.join_path(root, 'app')
+	uncached_output := os.join_path(root, 'app_uncached')
+	uncached_job := spawn os.exec([@VEXE, '-o', uncached_output, '-nocache', source])
+	normal := os.exec([@VEXE, '-o', output, source])
+	uncached := uncached_job.wait()
+	check_heap_map_assignment(normal, output)
+	check_heap_map_assignment(uncached, uncached_output)
+	serial := os.exec([@VEXE, '-o', output, '-no-parallel', source])
+	check_heap_map_assignment(serial, output)
+}
+
+fn check_heap_map_assignment(result os.Result, output string) {
+	assert result.exit_code == 0, result.output
+	run := os.exec([output])
+	assert run.exit_code == 0, run.output
+	assert run.output.trim_space() == 't1', run.output
 }
 
 fn test_pointer_map_index_is_preserved_in_multi_return_lvalue() {

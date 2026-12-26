@@ -183,12 +183,28 @@ fn render_limit_offset(dialect SQLDialect, num bool, qm string, mut c RowRenderS
 		out += ' LIMIT ${render_bind(query.limit, num, qm, mut c)}'
 	}
 	if query.offset >= 0 {
+		if dialect == .mysql && query.limit < 0 {
+			// MySQL has no OFFSET without LIMIT; its manual uses the largest u64 for "no limit".
+			out += ' LIMIT 18446744073709551615'
+		}
 		out += ' OFFSET ${render_bind(query.offset, num, qm, mut c)}'
 	}
 	return out
 }
 
 fn render_query_inner(dialect SQLDialect, q string, num bool, qm string, mut c RowRenderState, query &SqlQuery) string {
+	if query.count_rows {
+		mut inner := *query
+		inner.count_rows = false
+		// A set operation compares the projected rows, including every column of *.
+		if inner.items.len == 0 && !inner.distinct && inner.set_ops.len == 0 {
+			inner.items = [SqlSelectItem{
+				expr: sql_raw('1')
+			}]
+		}
+		inner_sql := render_query_inner(dialect, q, num, qm, mut c, &inner)
+		return 'SELECT count(*) FROM (${inner_sql}) AS ${render_qname('__orm_count', q)}'
+	}
 	mut out := ''
 	if query.ctes.len > 0 {
 		mut ctes := []string{cap: query.ctes.len}

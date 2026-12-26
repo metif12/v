@@ -1,5 +1,6 @@
 module main
 
+import json2
 import os
 import rand
 import v.pref
@@ -78,6 +79,7 @@ fn load_verification_project(paths []string) !VerificationProject {
 		seen[file] = true
 		source := os.read_file(file)!
 		mut aliases := map[string]string{}
+		mut ambiguous_aliases := map[string]bool{}
 		for imported in verify.source_imports(file, source)! {
 			if imported.module_name in ['C', 'JS'] { continue }
 			resolved := prefs.get_module_path(imported.module_name, file)
@@ -95,6 +97,10 @@ fn load_verification_project(paths []string) !VerificationProject {
 				directory_modules[directory] = module_name
 				module_directories[module_name] = directory
 			}
+			// `$if` branches can import different modules under one name.
+			if aliases[imported.alias] or { module_name } != module_name {
+				ambiguous_aliases[imported.alias] = true
+			}
 			aliases[imported.alias] = module_name
 			// Imports used only for their types are loaded too: they supply
 			// struct layouts and method signatures. Only reachable functions of
@@ -107,6 +113,7 @@ fn load_verification_project(paths []string) !VerificationProject {
 				pending << dependency
 			}
 		}
+		for alias, _ in ambiguous_aliases { aliases.delete(alias) }
 		sources << verify.SourceFile{
 			file:          file
 			source:        source
@@ -132,12 +139,13 @@ fn load_verification_project(paths []string) !VerificationProject {
 		}
 	}
 	// Code such as `$if flag ? { run_with_flag() }` calls functions of a file
-	// that this build leaves out. Their signatures let the caller be checked.
+	// that this build leaves out, also one of another target. Their signatures let
+	// the caller be checked.
 	mut flag_directories := module_directories.clone()
 	if builtin_directory != '' { flag_directories['builtin'] = builtin_directory }
 	for module_name, directory in flag_directories {
 		for name in os.ls(directory) or { []string{} } {
-			if !name.ends_with('.v') || !name.contains('_d_') || name.ends_with('_test.v')
+			if !name.ends_with('.v') || name.ends_with('_test.v') || name.contains('_test.')
 				|| name.ends_with('.js.v') || !c_backend_source(name) {
 				continue
 			}
@@ -152,19 +160,36 @@ fn load_verification_project(paths []string) !VerificationProject {
 			}
 		}
 	}
+	if builtin_directory != '' && builtin_directory == builtin_root(vlib_directory())
+		&& builtin_directory in root_directories {
+		errors := builtin_type_errors(builtin_directory)!
+		sources = sources.map(verify.SourceFile{
+			...it
+			type_errors: errors[it.file]
+		})
+	}
 	return VerificationProject{sources, root_modules, module_directories, import_directories}
 }
 
 fn check_project_sources(project VerificationProject) ! {
-	compile_project_snapshot(project, '')!
+	compile_project_snapshot(project, '', '')!
 }
 
-fn compile_project_snapshot(project VerificationProject, backend_function string) !string {
+@[params]
+struct SnapshotOptions {
+	original_root verify.SourceFile
+}
+
+fn compile_project_snapshot(project VerificationProject, backend_function string, build string, options SnapshotOptions) !string {
 	// The process id keeps concurrent runs apart even when their time-seeded
 	// UUIDs coincide.
 	directory := os.join_path(os.temp_dir(), 'v_verify_project_${os.getpid()}_${rand.uuid_v4()}')
 	os.mkdir(directory, mode: 0o700)!
 	defer { os.rmdir_all(directory) or {} }
+	mut executable := ''
+	if build != '' {
+		executable = os.join_path(directory, 'verified_output' + $if windows { '.exe' } $else { '' })
+	}
 	dependencies := os.join_path(directory, 'dependencies')
 	os.mkdir(dependencies, mode: 0o700)!
 	mut copied := map[string]string{}
@@ -183,6 +208,25 @@ fn compile_project_snapshot(project VerificationProject, backend_function string
 	for module_name in project.root_modules {
 		original := project.module_directories[module_name] or { '' }
 		in_place_roots[module_name] = vlib != '' && is_inside(original, vlib)
+	}
+	// An edited vlib root needs its own module copy. Explicit file selection
+	// leaves active siblings out of project.sources, but the checker needs them.
+	original_root := options.original_root
+	if in_place_roots[original_root.module_name] {
+		module_name := original_root.module_name
+		original := project.module_directories[module_name]
+		target := os.join_path(directory, 'vlib', os.path_rel(vlib, original)!)
+		os.mkdir_all(target)!
+		root_paths[module_name] = target
+		in_place_roots[module_name] = false
+		in_place << original_root
+		prefs := pref.new_preferences()
+		for file in pref.get_v_files_from_dir_for_backend_target(original, []string{}, 'c', prefs.target) {
+			if !c_backend_source(file) || os.real_path(file) == original_root.file { continue }
+			snapshot := os.join_path(target, os.file_name(file))
+			os.cp(file, snapshot)!
+			copied[snapshot] = file
+		}
 	}
 	for input in project.sources {
 		if input.signatures_only { continue }
@@ -213,12 +257,30 @@ fn compile_project_snapshot(project VerificationProject, backend_function string
 	search_paths << '@vmodules'
 	mut output := ''
 	for module_name in project.root_modules {
+		if build != '' && in_place_roots[module_name] {
+			return error('--build requires a project outside vlib')
+		}
+		if project.module_directories[module_name] == builtin_root(vlib) {
+			// Only the original builtin sources were checked at load time.
+			if !in_place_roots[module_name] {
+				target := root_paths[module_name]
+				errors := builtin_type_errors(target)!
+				file := os.real_path(os.join_path(target, os.file_name(original_root.file)))
+				for problem in errors[file] {
+					return error('V type checking failed:\n${original_root.file}:${problem.line}: ${problem.message}')
+				}
+			}
+			if backend_function != '' {
+				return error('the C backend check does not support `builtin`')
+			}
+			continue
+		}
 		root := if in_place_roots[module_name] {
 			project.module_directories[module_name]
 		} else {
 			root_paths[module_name]
 		}
-		output = compile_snapshot(root, directory, search_paths, copied, backend_function)!
+		output = compile_snapshot(root, directory, search_paths, copied, backend_function, executable)!
 		if backend_function != '' { break }
 	}
 	for input in in_place {
@@ -227,7 +289,63 @@ fn compile_project_snapshot(project VerificationProject, backend_function string
 			return error('`${input.file}` changed during verification')
 		}
 	}
+	if executable != '' {
+		// Publish only after compilation and snapshot checks. link never replaces an existing file.
+		os.link(executable, build)!
+	}
 	return output
+}
+
+fn builtin_root(vlib string) string {
+	return if vlib == '' { '' } else { os.join_path(vlib, 'builtin') }
+}
+
+struct CheckerDiagnostic {
+	file     string
+	line     int
+	severity string
+	message  string
+}
+
+// builtin_type_errors type-checks `builtin` as a program of its own, since every
+// other program already contains it, and returns the errors by file. V accepts
+// more in `builtin` than in a program, so rules about names, attributes and
+// `unsafe` blocks, which do not change what the code does, are left out.
+fn builtin_type_errors(directory string) !map[string][]verify.SourceError {
+	workdir := os.join_path(os.temp_dir(), 'v_verify_builtin_${os.getpid()}_${rand.uuid_v4()}')
+	os.mkdir(workdir, mode: 0o700)!
+	defer { os.rmdir_all(workdir) or {} }
+	code, output, _ := run_compiler(['-no-builtin', '-enable-globals', '-json-errors', '-message-limit',
+		'1000000', '-b', 'c', '-shared', '-no-skip-unused', '-check', directory],
+		workdir, false)!
+	mut errors := map[string][]verify.SourceError{}
+	mut found := 0
+	for line in output.split_into_lines() {
+		if !line.starts_with('{') { continue }
+		diagnostic := json2.decode[CheckerDiagnostic](line)!
+		if diagnostic.severity != 'error' { continue }
+		found++
+		if is_builtin_privilege(diagnostic.message) { continue }
+		file := os.real_path(os.join_path(directory, os.file_name(diagnostic.file)))
+		errors[file] << verify.SourceError{
+			line:    diagnostic.line
+			message: diagnostic.message
+		}
+	}
+	if code != 0 && found == 0 { return error('V type checking failed:\n${output}') }
+	return errors
+}
+
+// is_builtin_privilege reports whether an error is about something that only
+// `builtin` may do. The verifier itself rejects implicit narrowing conversions.
+fn is_builtin_privilege(message string) bool {
+	for prefix in ['struct name `', 'function name `', 'unknown attribute `',
+		'cannot use `u64` as `int` in argument', 'cannot use `u32` as `int` in argument'] {
+		if message.starts_with(prefix) { return true }
+	}
+	return message.contains('only allowed in `unsafe` blocks')
+		|| message.contains('must be called from an `unsafe` block')
+		|| message.contains('outside `unsafe`')
 }
 
 // vlib_directory returns the `vlib` directory of the compiler that checks the

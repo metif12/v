@@ -15,15 +15,15 @@ import v.ssa
 
 const inline_budget = 40
 // Allow more room for annotated accessors while still bounding each caller.
-const arm64_inline_budget = 75
-const arm64_hinted_budget = 200
+const native_inline_budget = 75
+const native_hinted_budget = 200
 // A native array descriptor fits in six words.
-const arm64_inline_struct_limit = 48
+const native_inline_struct_limit = 48
 const inline_call_cost = 12
 const inline_caller_growth_limit = 4000
 // A callee this cheap costs about as much as the call it replaces, so the
 // caller growth limit does not apply to it.
-const arm64_inline_tiny_cost = 75
+const native_inline_tiny_cost = 75
 
 fn inline_functions(mut m ssa.Module) {
 	mut state := []u8{len: m.funcs.len}
@@ -96,18 +96,18 @@ fn inline_function_cost(m &ssa.Module, fi int) (int, string) {
 		|| func.name in m.noinline_fns {
 		return -1, 'not inlinable'
 	}
-	hinted := m.target.arch == 'arm64' && func.name in m.inline_fns
-	struct_limit := if hinted { 2 * arm64_inline_struct_limit } else { arm64_inline_struct_limit }
+	hinted := m.target.uses_native_ssa() && func.name in m.inline_fns
+	struct_limit := if hinted { 2 * native_inline_struct_limit } else { native_inline_struct_limit }
 	struct_result := func.typ != 0 && !is_inline_scalar(m, func.typ) && m.type_store.types[func.typ].kind != .void_t
-	if struct_result && (m.target.arch != 'arm64' || m.type_store.types[func.typ].kind != .struct_t
+	if struct_result && (!m.target.uses_native_ssa() || m.type_store.types[func.typ].kind != .struct_t
 		|| m.type_size(func.typ) > struct_limit) {
 		return -1, 'non-scalar return type'
 	}
 	mut returned := false
 	budget := if hinted {
-		arm64_hinted_budget
-	} else if m.target.arch == 'arm64' {
-		arm64_inline_budget
+		native_hinted_budget
+	} else if m.target.uses_native_ssa() {
+		native_inline_budget
 	} else {
 		inline_budget
 	}
@@ -122,7 +122,7 @@ fn inline_function_cost(m &ssa.Module, fi int) (int, string) {
 		if is_inline_scalar(m, typ) { continue }
 		// Small by-value structs can be substituted directly when the
 		// argument type matches. Account for the possible copy in words.
-		if m.target.arch != 'arm64' || typ <= 0 || typ >= m.type_store.types.len
+		if !m.target.uses_native_ssa() || typ <= 0 || typ >= m.type_store.types.len
 			|| m.type_store.types[typ].kind != .struct_t || m.type_size(typ) > struct_limit {
 			return -1, 'non-scalar parameter'
 		}
@@ -150,7 +150,7 @@ fn inline_function_cost(m &ssa.Module, fi int) (int, string) {
 					return -1, 'unsupported instruction'
 				}
 				.switch_ {
-					if m.target.arch != 'arm64' {
+					if !m.target.uses_native_ssa() {
 						return -1, 'unsupported instruction'
 					}
 					cost++
@@ -199,7 +199,7 @@ fn inline_calls_in(mut m ssa.Module, caller int, costs []int) {
 				at++
 				continue
 			}
-			tiny := m.target.arch == 'arm64' && costs[callee] <= arm64_inline_tiny_cost
+			tiny := m.target.uses_native_ssa() && costs[callee] <= native_inline_tiny_cost
 			if callee == caller || costs[callee] < 0 {
 				at++
 				continue
@@ -242,9 +242,9 @@ fn inline_arguments_match(m &ssa.Module, call_id ssa.ValueID, callee int) bool {
 		arg := m.values[instr.operands[i + 1]]
 		target := m.values[param].typ
 		if arg.typ == target { continue }
-		// The ARM64 ABI passes typed pointers and void pointers alike.
+		// Both native ABIs pass typed pointers and void pointers alike.
 		// Preserve the formal pointee type inside the cloned body.
-		if m.target.arch != 'arm64' || arg.typ <= 0 || target <= 0
+		if !m.target.uses_native_ssa() || arg.typ <= 0 || target <= 0
 			|| m.type_store.types[arg.typ].kind != .ptr_t || m.type_store.types[target].kind != .ptr_t {
 			return false
 		}
@@ -278,11 +278,11 @@ fn inline_call(mut m ssa.Module, caller int, blk_id int, at int, callee int) ?in
 	retarget_phi_predecessors(mut m, blk_id, cont)
 
 	mut block_map := map[int]int{}
-	mut new_blocks := []int{}
+	mut new_blocks := []ssa.BlockID{cap: m.funcs[callee].blocks.len + 1}
 	for old_block in m.funcs[callee].blocks {
 		duplicate := int(m.add_block(caller, 'inlined'))
 		block_map[old_block] = duplicate
-		new_blocks << duplicate
+		new_blocks << ssa.BlockID(duplicate)
 	}
 	mut value_map := map[int]ssa.ValueID{}
 	for i, param in m.funcs[callee].params {
@@ -340,10 +340,17 @@ fn inline_call(mut m ssa.Module, caller int, blk_id int, at int, callee int) ?in
 			instr := m.instrs[m.values[originals[bi][vi]].index]
 			mut fresh := m.instrs[m.values[new_id].index]
 			for oi, operand in instr.operands {
-				fresh.operands[oi] = if instr.is_value_operand(oi) {
-					value_map[int(operand)] or { operand }
-				} else {
-					ssa.ValueID(block_map[int(operand)] or { int(operand) })
+				if !instr.is_value_operand(oi) {
+					fresh.operands[oi] = ssa.ValueID(block_map[int(operand)] or { int(operand) })
+					continue
+				}
+				mapped := value_map[int(operand)] or { operand }
+				fresh.operands[oi] = mapped
+				// A caller argument can be the result of a call in a queued
+				// continuation. Its replacement must see this new use before
+				// the pass rebuilds all use lists. Returns become jumps below.
+				if instr.op != .ret && m.values[operand].kind == .argument {
+					m.add_value_user(mapped, new_id)
 				}
 			}
 			if instr.op == .ret {
@@ -375,7 +382,12 @@ fn inline_call(mut m ssa.Module, caller int, blk_id int, at int, callee int) ?in
 		m.replace_uses(call_id, result)
 	}
 	m.detach_instruction_uses(call_id)
-	place_inlined_blocks(mut m, caller, blk_id, new_blocks, cont)
+	// add_block appended the continuation and all copied blocks. Move that
+	// suffix next to the call, reusing the caller's existing capacity.
+	new_blocks << ssa.BlockID(cont)
+	m.funcs[caller].blocks.trim(m.funcs[caller].blocks.len - new_blocks.len)
+	at_block := m.funcs[caller].blocks.index(ssa.BlockID(blk_id))
+	m.funcs[caller].blocks.insert(at_block + 1, new_blocks)
 	return cont
 }
 
@@ -411,23 +423,4 @@ fn retarget_phi_predecessors(mut m ssa.Module, from int, to int) {
 			m.instrs[val.index] = phi
 		}
 	}
-}
-
-// place_inlined_blocks keeps the copy next to its call, so branches stay short
-// and live intervals stay tight.
-fn place_inlined_blocks(mut m ssa.Module, caller int, blk_id int, new_blocks []int, cont int) {
-	mut layout := []ssa.BlockID{cap: m.funcs[caller].blocks.len}
-	for existing in m.funcs[caller].blocks {
-		if existing == cont || existing in new_blocks {
-			continue
-		}
-		layout << existing
-		if existing == blk_id {
-			for added in new_blocks {
-				layout << ssa.BlockID(added)
-			}
-			layout << ssa.BlockID(cont)
-		}
-	}
-	m.funcs[caller].blocks = layout
 }
