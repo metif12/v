@@ -453,10 +453,11 @@ mut:
 // same-named locals of sibling blocks stay apart; other bindings are keyed by name.
 struct OwnershipEscapeScan {
 mut:
-	escapes  map[string][]string
-	decl_ids map[string][]int
-	visible  map[string]int
-	undo     []OwnershipEscapeScanUndo
+	escapes      map[string][]string
+	stored_addrs map[string][]string
+	decl_ids     map[string][]int
+	visible      map[string]int
+	undo         []OwnershipEscapeScanUndo
 }
 
 struct OwnershipEscapeScanUndo {
@@ -2367,9 +2368,8 @@ fn (tc &TypeChecker) ownership_moved_drop_paths(root string, moved_vars map[stri
 // strict-ownership drop leaves every such projection to whoever received it. This can
 // leak a field the body only cloned, but never releases storage that left the local.
 fn (mut tc TypeChecker) ownership_target_escaped_paths(target OwnershipDropTarget, name string, decl_pos flat.NodeId) []string {
-	// Under -autofree, address-escaped locals are heap-promoted by lowering. Their
-	// scope destructor must keep the box and its fields alive, so the `&` escapes
-	// matter even without strict-ownership aggregate cleanup.
+	// Under -autofree, a local whose address is stored into a longer-lived aggregate
+	// is heap-promoted by lowering; its destructor must keep the box and fields alive.
 	if !target.local_aggregate && !tc.autofree_mode {
 		return []string{}
 	}
@@ -2386,18 +2386,16 @@ fn (mut tc TypeChecker) ownership_target_escaped_paths(target OwnershipDropTarge
 		st.projection_escapes = scan
 	}
 	scan := &st.projection_escapes
-	mut paths := (scan.escapes[name] or { []string{} }).clone()
+	table := if target.local_aggregate { scan.escapes } else { scan.stored_addrs }
+	mut paths := (table[name] or { []string{} }).clone()
 	decl_ids := scan.decl_ids[name] or { []int{} }
 	if int(decl_pos) in decl_ids {
-		paths << scan.escapes['${int(decl_pos)}\x01${name}'] or { []string{} }
+		paths << table['${int(decl_pos)}\x01${name}'] or { []string{} }
 	} else {
 		// A reassigned or otherwise unmatched binding takes every same-named declaration's uses.
 		for decl_id in decl_ids {
-			paths << scan.escapes['${decl_id}\x01${name}'] or { []string{} }
+			paths << table['${decl_id}\x01${name}'] or { []string{} }
 		}
-	}
-	if !target.local_aggregate {
-		return paths.filter(it.starts_with('&'))
 	}
 	return paths
 }
@@ -2486,7 +2484,7 @@ fn (tc &TypeChecker) ownership_scan_projection_escapes(id flat.NodeId, value boo
 			root, path := tc.ownership_projection_root_path(id)
 			if root.len > 0 {
 				if value {
-					ownership_add_projection_escape(mut out, root, path)
+					ownership_add_projection_escape(mut out, root, path, false)
 				}
 				tc.ownership_scan_projection_chain_indexes(id, mut out)
 				return
@@ -2506,7 +2504,7 @@ fn (tc &TypeChecker) ownership_scan_projection_escapes(id flat.NodeId, value boo
 				root, path := tc.ownership_projection_root_path(receiver_id)
 				if root.len > 0 && path.len > 0 {
 					marker := if callee.value.contains('unsafe') { '' } else { '!' }
-					ownership_add_projection_escape(mut out, root, path + marker)
+					ownership_add_projection_escape(mut out, root, path + marker, false)
 					tc.ownership_scan_projection_chain_indexes(receiver_id, mut out)
 				} else {
 					tc.ownership_scan_projection_escapes(receiver_id, false, mut out)
@@ -2539,9 +2537,23 @@ fn (tc &TypeChecker) ownership_scan_projection_escapes(id flat.NodeId, value boo
 			operand_id := tc.a.child(&node, 0)
 			if node.op == .amp {
 				root, path := tc.ownership_projection_root_path(operand_id)
+				parent_id := tc.a.parent(id)
+				parent := if parent_id >= 0 && int(parent_id) < tc.a.nodes.len {
+					tc.a.nodes[int(parent_id)]
+				} else {
+					flat.Node{}
+				}
+				// `b := &a` only creates a short-lived pointer alias in the same block;
+				// an address stored in an aggregate or returned outlives the local's drop.
+				mut long_lived := parent.kind != .decl_assign
+				if parent.kind == .assign && parent.children_count > 0 {
+					lhs := tc.a.child_node(&parent, 0)
+					if lhs.kind == .ident {
+						long_lived = false
+					}
+				}
 				if value && root.len > 0 {
-					// A stored address of the local or of one of its fields outlives the drop.
-					ownership_add_projection_escape(mut out, root, '&' + path)
+					ownership_add_projection_escape(mut out, root, '&' + path, long_lived)
 				}
 			}
 			tc.ownership_scan_projection_escapes(operand_id, false, mut out)
@@ -2595,12 +2607,19 @@ fn (tc &TypeChecker) ownership_scan_projection_chain_indexes(id flat.NodeId, mut
 	}
 }
 
-fn ownership_add_projection_escape(mut out OwnershipEscapeScan, root string, path string) {
+fn ownership_add_projection_escape(mut out OwnershipEscapeScan, root string, path string, stored_addr bool) {
 	key := if decl_id := out.visible[root] { '${decl_id}\x01${root}' } else { root }
 	mut paths := out.escapes[key] or { []string{} }
 	if path !in paths {
 		paths << path
 		out.escapes[key] = paths
+	}
+	if stored_addr {
+		mut addrs := out.stored_addrs[key] or { []string{} }
+		if path !in addrs {
+			addrs << path
+			out.stored_addrs[key] = addrs
+		}
 	}
 }
 
