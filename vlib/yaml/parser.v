@@ -66,6 +66,11 @@ fn (mut p Parser) parse() !Any {
 		if strip_comments(inline).trim_space() == '' {
 			p.idx++
 			p.skip_trivia(false)
+		} else if strip_node_decorators(strip_comments(inline).trim_space()) == '' {
+			// A standalone tag/decorator line (e.g. `--- !!set`) describes the
+			// following node; skip it so that node is parsed from the next line.
+			p.idx++
+			p.skip_trivia(false)
 		} else {
 			p.inline_document_line = p.idx
 			p.lines[p.idx] = inline
@@ -226,6 +231,13 @@ fn (mut p Parser) parse_node(indent int) !Any {
 		}
 		return p.parse_sequence(current_indent)
 	}
+	if content == '?' || content.starts_with('? ') {
+		p.depth = increment_nesting_depth(p.depth)!
+		defer {
+			p.depth--
+		}
+		return p.parse_mapping(current_indent)
+	}
 	if split_mapping_entry(content).ok {
 		p.depth = increment_nesting_depth(p.depth)!
 		defer {
@@ -288,6 +300,9 @@ fn (mut p Parser) gather_plain_continuation(initial string, base_indent int) str
 		if trimmed.starts_with('- ') || trimmed == '-' {
 			break
 		}
+		if trimmed.starts_with('? ') || trimmed == '?' {
+			break
+		}
 		if split_mapping_entry(trimmed).ok {
 			break
 		}
@@ -320,6 +335,33 @@ fn (mut p Parser) parse_mapping(indent int) !Any {
 			return error('yaml: unexpected indentation on line ${p.idx + 1}')
 		}
 		content := p.current_content()!
+		if content == '?' || content.starts_with('? ') {
+			key_text := if content.len > 1 { content[1..].trim_space() } else { '' }
+			key_decorators := extract_decorators(key_text)
+			key := parse_key(key_text) or {
+				return error('yaml: expected a key on line ${p.idx + 1}')
+			}
+			if key in result {
+				return error("yaml: duplicate mapping key '${key}' on line ${p.idx + 1}")
+			}
+			p.idx++
+			if key_decorators.anchor != '' {
+				p.register_anchor(key_decorators.anchor, Any(key))
+			}
+			mut value := Any(null)
+			p.skip_trivia(false)
+			if p.idx < p.lines.len && !p.at_document_boundary(p.idx)
+				&& p.line_indent(p.idx)! == indent {
+				val_content := p.current_content()!
+				if val_content == ':' || val_content.starts_with(': ') {
+					rest := if val_content.len > 1 { val_content[1..].trim_space() } else { '' }
+					p.idx++
+					value = p.parse_mapping_value(rest, indent)!
+				}
+			}
+			result[key] = value
+			continue
+		}
 		entry := split_mapping_entry(content)
 		if !entry.ok {
 			return error('yaml: expected a mapping entry on line ${p.idx + 1}')
@@ -328,6 +370,9 @@ fn (mut p Parser) parse_mapping(indent int) !Any {
 			return error("yaml: duplicate mapping key '${entry.key}' on line ${p.idx + 1}")
 		}
 		p.idx++
+		if entry.anchor != '' {
+			p.register_anchor(entry.anchor, Any(entry.key))
+		}
 		result[entry.key] = p.parse_mapping_value(entry.rest, indent)!
 	}
 	return Any(result)
@@ -735,25 +780,29 @@ fn (p &Parser) line_indent(index int) !int {
 	for indent < line.len && line[indent] == ` ` {
 		indent++
 	}
-	if indent < line.len && line[indent] == `\t` {
+	if indent == 0 && line.len > 0 && line[0] == `\t` {
 		return error('yaml: tabs are not supported for indentation on line ${index + 1}')
 	}
 	return indent
 }
 
 struct MappingEntry {
-	key  string
-	rest string
-	ok   bool
+	key    string
+	rest   string
+	anchor string
+	ok     bool
 }
 
 fn split_mapping_entry(content string) MappingEntry {
+	decorators := extract_decorators(content)
 	mut in_single := false
 	mut in_double := false
 	mut escape := false
 	mut bracket_depth := 0
 	mut brace_depth := 0
-	mut i := 0
+	// Start after leading anchors/aliases/tags so a `:` inside a decorator
+	// (e.g. `&a: key: value`) is not mistaken for a mapping separator.
+	mut i := content.len - decorators.rest.len
 	for i < content.len {
 		ch := content[i]
 		if in_double {
@@ -809,13 +858,14 @@ fn split_mapping_entry(content string) MappingEntry {
 						return MappingEntry{}
 					}
 					return MappingEntry{
-						key:  parse_key(key_text) or { return MappingEntry{} }
-						rest: if i + 1 < content.len {
+						key:    parse_key(key_text) or { return MappingEntry{} }
+						rest:   if i + 1 < content.len {
 							content[i + 1..].trim_space()
 						} else {
 							''
 						}
-						ok:   true
+						anchor: decorators.anchor
+						ok:     true
 					}
 				}
 			}

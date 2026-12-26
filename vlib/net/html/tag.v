@@ -1,5 +1,6 @@
 module html
 
+import encoding.html as ehtml
 import strings
 import datatypes
 
@@ -102,11 +103,21 @@ struct TagSerializationEvent {
 	is_closing bool
 }
 
-// text returns the text contents of the tag and its children.
+// decode_text decodes HTML character references in text nodes. Raw text
+// elements (`script`, `style`) keep their content verbatim per the HTML spec.
+fn decode_text(name string, text string) string {
+	if name == 'script' || name == 'style' {
+		return text
+	}
+	return ehtml.unescape(text, all: true)
+}
+
+// text returns the text contents of the tag and its children, with HTML
+// character references decoded.
 // A br element (including the parser's br/ form) contributes a newline.
 pub fn (tag &Tag) text() string {
 	if tag.is_synthetic_text() {
-		return tag.leading_text()
+		return decode_text(tag.name, tag.leading_text())
 	}
 	// Only the line-break element maps to a newline: a prefix match would
 	// also catch custom elements like `bracket` and drop their content.
@@ -116,12 +127,12 @@ pub fn (tag &Tag) text() string {
 		return '\n'
 	}
 	mut text_str := strings.new_builder(200)
-	text_str.write_string(tag.leading_text())
+	text_str.write_string(decode_text(tag.name, tag.leading_text()))
 	mut walker := new_tag_walker(tag)
 	for {
 		child := walker.next() or { break }
 		if child.is_synthetic_text() {
-			text_str.write_string(child.leading_text())
+			text_str.write_string(decode_text(child.name, child.leading_text()))
 			walker.skip_current_children()
 			continue
 		}
@@ -130,7 +141,7 @@ pub fn (tag &Tag) text() string {
 			walker.skip_current_children()
 			continue
 		}
-		text_str.write_string(child.leading_text())
+		text_str.write_string(decode_text(child.name, child.leading_text()))
 	}
 	return text_str.str()
 }
@@ -208,7 +219,7 @@ fn (tag &Tag) write_opening(mut html_str strings.Builder) {
 	for key, value in tag.attributes {
 		html_str.write_string(' ${key}')
 		if value != '' {
-			html_str.write_string('="${value}"')
+			html_str.write_string('="${ehtml.escape(value)}"')
 		}
 	}
 	html_str.write_string(if tag.closed && tag.close_type == .in_name { '/>' } else { '>' })

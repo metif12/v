@@ -612,3 +612,23 @@ fn test_synthetic_text_nodes_cannot_become_dom_containers() {
 	assert dom.get_root().children.len == 300
 	assert dom.get_root().content == 'x'.repeat(300)
 }
+
+fn test_text_decodes_character_references() {
+	doc := parse('<body><p>1 &lt; 2 &amp; 3 &#65; &copy;</p></body>')
+	p := doc.get_tags(name: 'p')[0]
+	assert p.text() == '1 < 2 & 3 A ©'
+	// Serialization keeps the original source markup.
+	assert p.str() == '<p>1 &lt; 2 &amp; 3 &#65; &copy;</p>'
+	// Raw text elements do not interpret character references.
+	assert parse('<script>1 &lt; 2</script>').get_tags(name: 'script')[0].text() == '1 &lt; 2'
+}
+
+fn test_attribute_values_decode_character_references() {
+	doc := parse('<body><a href="/?a=1&amp;b=2" title="&lt;b&gt;&#39;" data-x=1&amp;2>x</a></body>')
+	a := doc.get_tags(name: 'a')[0]
+	assert a.attributes['href'] == '/?a=1&b=2'
+	assert a.attributes['title'] == "<b>'"
+	assert a.attributes['data-x'] == '1&2'
+	// Serialization escapes the decoded values again.
+	assert a.str().contains('href="/?a=1&amp;b=2"')
+}
