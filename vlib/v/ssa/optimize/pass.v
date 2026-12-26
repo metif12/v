@@ -87,6 +87,9 @@ pub fn default_pipeline(opts OptimizeOptions) []Pass {
 		passes << CsePass{}
 		passes << MemoryPass{}
 		passes << SimplifyPhi2Pass{}
+		if opts.o3 {
+			passes << JumpThreadPass{}
+		}
 	}
 	if opts.eliminate_phis {
 		passes << EliminatePhiPass{}
@@ -338,6 +341,19 @@ fn (p SccpPass) label() string {
 
 fn (p SccpPass) run(mut m ssa.Module, mut _ctx PassContext) {
 	if sccp_optimize(mut m) {
+		o3_refresh(mut m)
+	}
+}
+
+// JumpThreadPass redirects edges whose outcome is implied by a predecessor.
+struct JumpThreadPass {}
+
+fn (p JumpThreadPass) label() string {
+	return 'thread_jumps'
+}
+
+fn (p JumpThreadPass) run(mut m ssa.Module, mut _ctx PassContext) {
+	if thread_jumps(mut m) {
 		o3_refresh(mut m)
 	}
 }
