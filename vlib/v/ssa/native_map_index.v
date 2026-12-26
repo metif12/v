@@ -5,8 +5,9 @@ module ssa
 fn (mut b Builder) register_native_map_index_helpers() {
 	ptr_i8 := b.m.type_store.get_ptr(b.i8_type)
 	ptr_state := b.m.type_store.get_ptr(b.map_state_type)
-	if b.m.target.arch == 'arm64' && 'map_hash_string' in b.runtime_fn_ids {
-		id := b.register_synthetic_function('v_map_string_hash', b.i64_type, [ptr_i8])
+	if b.m.target.uses_native_ssa() && 'map_hash_string' in b.runtime_fn_ids {
+		params := if b.map_string_in_registers() { [ptr_i8, b.i64_type] } else { [ptr_i8] }
+		id := b.register_synthetic_function('v_map_string_hash', b.i64_type, params)
 		b.generate_map_string_hash(id)
 	}
 	hash_id := b.register_synthetic_function('v_native_map_hash_key', b.i64_type,
@@ -40,16 +41,31 @@ fn (mut b Builder) native_map_key_hash(block BlockID, state ValueID, key ValueID
 	return b.block_instr3(.call, block, b.i64_type, ref, state, key)
 }
 
+// ARM64 can load both words directly into x0 and x1 with one LDP.
+// Only the private helper uses this convention. Callbacks still take a key pointer.
+fn (b &Builder) map_string_in_registers() bool {
+	return b.m.target.arch == 'arm64' && b.m.struct_field_size(b.str_type, 1) == 8
+}
+
 // Use the production map_hash_bytes algorithm for native string maps.
-// ARM64 can load unaligned words directly. The two end loads overlap on
+// Both native targets can load unaligned words directly. The two end loads overlap on
 // short keys but never read outside the string.
 fn (mut b Builder) generate_map_string_hash(id int) {
 	ptr := b.m.type_store.get_ptr(b.i8_type)
 	entry := b.m.add_block(id, 'hash_entry')
-	key := b.func_add_argument(id, ptr, 'key')
-	data := b.block_instr1(.load, entry, ptr, b.block_struct_field_ptr(entry, key, b.str_type, 0))
-	length := b.block_load_native_int(entry, b.block_struct_field_ptr(entry, key, b.str_type, 1))
-	n := b.block_instr1(.zext, entry, b.i64_type, length)
+	key_arg := b.func_add_argument(id, ptr, 'key')
+	split := b.map_string_in_registers()
+	data := if split {
+		key_arg
+	} else {
+		b.block_instr1(.load, entry, ptr, b.block_struct_field_ptr(entry, key_arg, b.str_type, 0))
+	}
+	n := if split {
+		b.func_add_argument(id, b.i64_type, 'length')
+	} else {
+		length := b.block_load_native_int(entry, b.block_struct_field_ptr(entry, key_arg, b.str_type, 1))
+		b.block_instr1(.zext, entry, b.i64_type, length)
+	}
 	zero := b.m.get_or_add_const(b.i64_type, '0')
 	one := b.m.get_or_add_const(b.i64_type, '1')
 	four := b.m.get_or_add_const(b.i64_type, '4')
@@ -117,8 +133,10 @@ fn (mut b Builder) generate_map_string_hash(id int) {
 			b.block_instr2(.add, bytes, ptr, data, byte_offset)
 		}
 		ch := b.block_instr1(.load, bytes, b.u8_type, addr)
+		// Put the shift next to its consumer so ARM64 can use ORR with LSL.
+		wide := b.block_instr1(.zext, bytes, b.i64_type, ch)
 		shifted := b.block_instr2(.shl, bytes, b.i64_type, packed, eight)
-		packed = b.block_instr2(.or_, bytes, b.i64_type, shifted, b.block_instr1(.zext, bytes, b.i64_type, ch))
+		packed = b.block_instr2(.or_, bytes, b.i64_type, wide, shifted)
 	}
 	b.block_instr1(.ret, bytes, b.void_type, b.map_mix(bytes, packed, zero, k1, seed))
 }
@@ -139,6 +157,12 @@ fn (mut b Builder) map_mix(block BlockID, left ValueID, right ValueID, k1 ValueI
 
 fn (mut b Builder) map_string_hash(block BlockID, key ValueID) ValueID {
 	ref := b.m.add_value(.func_ref, b.i64_type, 'v_map_string_hash', b.fn_ids['v_map_string_hash'])
+	if b.map_string_in_registers() {
+		ptr := b.m.type_store.get_ptr(b.i8_type)
+		data := b.block_instr1(.load, block, ptr, b.block_struct_field_ptr(block, key, b.str_type, 0))
+		length := b.block_load_native_int(block, b.block_struct_field_ptr(block, key, b.str_type, 1))
+		return b.block_instr3(.call, block, b.i64_type, ref, data, length)
+	}
 	return b.block_instr2(.call, block, b.i64_type, ref, key)
 }
 
@@ -160,7 +184,7 @@ fn (mut b Builder) generate_native_map_hash_body(func_id int) {
 		ret_type: b.i64_type
 	})
 	mut indirect := custom
-	if b.m.target.arch == 'arm64' && 'map_hash_string' in b.runtime_fn_ids {
+	if b.m.target.uses_native_ssa() && 'map_hash_string' in b.runtime_fn_ids {
 		standard := b.m.add_block(func_id, 'hash_standard_string')
 		indirect = b.m.add_block(func_id, 'hash_indirect')
 		fn_ref := b.m.add_value(.func_ref, b.i64_type, 'map_hash_string', b.runtime_fn_ids['map_hash_string'])
@@ -181,7 +205,7 @@ fn (mut b Builder) generate_native_map_hash_body(func_id int) {
 	ref := b.m.add_value(.func_ref, b.i64_type, 'wyhash', b.fn_ids['wyhash'])
 	zero := b.m.get_or_add_const(b.i64_type, '0')
 	secret := b.m.get_or_add_const(b.m.type_store.get_ptr(b.u64_type), '0')
-	if b.m.target.arch == 'arm64' && 'map_hash_string' in b.runtime_fn_ids {
+	if b.m.target.uses_native_ssa() && 'map_hash_string' in b.runtime_fn_ids {
 		b.block_instr1(.ret, string_block, b.void_type, b.map_string_hash(string_block, key))
 	} else {
 		string_ptr := b.block_instr1(.bitcast, string_block, b.m.type_store.get_ptr(b.str_type),
@@ -194,7 +218,7 @@ fn (mut b Builder) generate_native_map_hash_body(func_id int) {
 		string_hash := b.m.add_instr(.call, string_block, b.i64_type, [ref, data, len, zero, secret])
 		b.block_instr1(.ret, string_block, b.void_type, string_hash)
 	}
-	if b.m.target.arch == 'arm64' {
+	if b.m.target.uses_native_ssa() {
 		bytes_block = b.native_map_word_hashes(func_id, bytes_block, size, key, ValueID(0), BlockID(0))
 	}
 	bytes_hash := b.m.add_instr(.call, bytes_block, b.i64_type, [ref, key, size, zero, secret])
@@ -289,7 +313,7 @@ fn (mut b Builder) grow_native_map_slots(id int, start BlockID, state ValueID, o
 // The dense length is a signed 32-bit field, so a zero-based position fits
 // in bits 33..63. Set bit 32 to keep position zero distinct from an empty word
 // even when the cached low hash word is zero.
-fn (mut b Builder) arm64_map_slot(block BlockID, position ValueID, tag ValueID) ValueID {
+fn (mut b Builder) native_map_slot(block BlockID, position ValueID, tag ValueID) ValueID {
 	occupied := b.block_instr2(.or_, block, b.i64_type, tag, b.m.get_or_add_const(b.i64_type, '4294967296'))
 	upper := b.block_instr2(.shl, block, b.i64_type, position, b.m.get_or_add_const(b.i64_type, '33'))
 	return b.block_instr2(.or_, block, b.i64_type, occupied, upper)
@@ -346,7 +370,7 @@ fn (mut b Builder) generate_native_map_index_body(func_id int) {
 	new_slots := b.block_instr3(.call, allocate, ptr_i8, calloc_ref, candidate, eight)
 	old_slots := b.block_instr1(.load, allocate, ptr_i8, slots_ptr)
 	b.block_instr2(.store, allocate, b.void_type, zero, indexed_len_ptr)
-	release := if b.m.target.arch == 'arm64' && b.m.target.ptr_size == 8 {
+	release := if b.m.target.uses_native_ssa() {
 		b.grow_native_map_slots(func_id, allocate, state, old_slots, cap, indexed_len, new_slots,
 			candidate, indexed_len_ptr)
 	} else {
@@ -385,9 +409,9 @@ fn (mut b Builder) generate_native_map_index_body(func_id int) {
 	b.block_instr2(.store, probe_next, b.void_type, next_slot, slot_slot)
 	b.block_instr1(.jmp, probe_next, b.void_type, ValueID(probe))
 	next_index := b.block_instr2(.add, store, b.i64_type, i, one)
-	entry_word := if b.m.target.arch == 'arm64' && b.m.target.ptr_size == 8 {
+	entry_word := if b.m.target.uses_native_ssa() {
 		tag := b.block_instr2(.and_, store, b.i64_type, hash, b.m.get_or_add_const(b.i64_type, '4294967295'))
-		b.arm64_map_slot(store, i, tag)
+		b.native_map_slot(store, i, tag)
 	} else {
 		next_index
 	}
@@ -398,7 +422,7 @@ fn (mut b Builder) generate_native_map_index_body(func_id int) {
 	b.block_instr0(.ret, finish, b.void_type)
 }
 
-// compare_map_strings compares short ARM64 keys with up to two unaligned loads
+// compare_map_strings compares short keys with up to two unaligned loads
 // per string. The first and last words may overlap but never cross either end.
 fn (mut b Builder) compare_map_strings(id int, entry BlockID, left ValueID, right ValueID,
 	found BlockID, next BlockID) {
@@ -470,6 +494,42 @@ enum NativeMapLookup {
 	get_check
 }
 
+// A single dense slot can be compared without hashing. Keep the indexed
+// path for callbacks and tombstones, even when the live count is one.
+fn (mut b Builder) native_map_single_lookup(id int, mode NativeMapLookup, start BlockID,
+	state ValueID, key ValueID, prepare BlockID, missing BlockID) {
+	ptr := b.m.type_store.get_ptr(b.i8_type)
+	zero := b.m.get_or_add_const(b.i64_type, '0')
+	compare := b.m.add_block(id, 'map_single_compare')
+	bytes := b.m.add_block(id, 'map_single_bytes')
+	strings := b.m.add_block(id, 'map_single_strings')
+	hit := b.m.add_block(id, 'map_single_hit')
+	hash := b.block_instr1(.load, start, b.i64_type, b.map_state_field_ptr(start, state, 9))
+	eq := b.block_instr1(.load, start, b.i64_type, b.map_state_field_ptr(start, state, 10))
+	callbacks := b.block_instr2(.or_, start, b.i64_type, hash, eq)
+	deletes := b.block_instr1(.load, start, b.u32_type, b.map_dense_field_ptr(start, state, 4))
+	flags := b.block_instr2(.or_, start, b.i64_type, callbacks, b.block_instr1(.zext, start,
+		b.i64_type, deletes))
+	indexed := b.block_instr2(.ne, start, b.i1_type, flags, zero)
+	b.block_instr3(.br, start, b.void_type, indexed, ValueID(prepare), ValueID(compare))
+	stored := b.block_instr1(.load, compare, ptr, b.map_state_field_ptr(compare, state, 0))
+	flag := b.block_instr1(.load, compare, b.i8_type, b.map_has_string_keys_ptr(compare, state))
+	is_string := b.block_instr2(.ne, compare, b.i1_type, flag, b.m.get_or_add_const(b.i8_type, '0'))
+	b.block_instr3(.br, compare, b.void_type, is_string, ValueID(strings), ValueID(bytes))
+	size := b.map_state_load_i64(bytes, state, 4)
+	ref := b.m.add_value(.func_ref, b.i64_type, 'memcmp', b.fn_ids['memcmp'])
+	diff := b.block_instr4(.call, bytes, b.i64_type, ref, stored, key, size)
+	equal := b.block_instr2(.eq, bytes, b.i1_type, diff, zero)
+	b.block_instr3(.br, bytes, b.void_type, equal, ValueID(hit), ValueID(missing))
+	b.compare_map_strings(id, strings, stored, key, hit, missing)
+	value := if mode == .exists {
+		b.m.get_or_add_const(b.i1_type, '1')
+	} else {
+		b.block_instr1(.load, hit, ptr, b.map_state_field_ptr(hit, state, 1))
+	}
+	b.block_instr1(.ret, hit, b.void_type, value)
+}
+
 fn (mut b Builder) generate_native_map_find_body(func_id int, mode NativeMapLookup) {
 	inserting := mode == .insert
 	ptr_i8 := b.m.type_store.get_ptr(b.i8_type)
@@ -493,7 +553,7 @@ fn (mut b Builder) generate_native_map_find_body(func_id int, mode NativeMapLook
 	check_state := b.m.add_block(func_id, 'map_find_state')
 	check_len := b.m.add_block(func_id, 'map_find_len')
 	prepare := b.m.add_block(func_id, 'map_find_prepare')
-	tagged := b.m.target.arch == 'arm64' && b.m.target.ptr_size == 8
+	tagged := b.m.target.uses_native_ssa()
 	direct_hash := tagged && 'map_hash_string' in b.runtime_fn_ids
 	direct_eq := tagged && 'map_eq_string' in b.runtime_fn_ids
 	dispatch := b.m.add_block(func_id, 'map_find_dispatch')
@@ -526,8 +586,19 @@ fn (mut b Builder) generate_native_map_find_body(func_id int, mode NativeMapLook
 	b.block_instr3(.br, check_state, b.void_type, has_state, ValueID(check_len),
 		ValueID(missing))
 	len := b.map_state_load_i64(check_len, state, 3)
-	has_entries := b.block_instr2(.ne, check_len, b.i1_type, len, zero)
-	b.block_instr3(.br, check_len, b.void_type, has_entries, ValueID(prepare), ValueID(missing))
+	if b.m.target.arch == 'arm64' && tagged && mode in [.exists, .get, .get_check]
+		&& b.m.struct_field_size(b.str_type, 1) == 8 {
+		small := b.m.add_block(func_id, 'map_find_small')
+		single := b.m.add_block(func_id, 'map_find_single')
+		tiny := b.block_instr2(.ule, check_len, b.i1_type, len, one)
+		b.block_instr3(.br, check_len, b.void_type, tiny, ValueID(small), ValueID(prepare))
+		empty := b.block_instr2(.eq, small, b.i1_type, len, zero)
+		b.block_instr3(.br, small, b.void_type, empty, ValueID(missing), ValueID(single))
+		b.native_map_single_lookup(func_id, mode, single, state, key, prepare, missing)
+	} else {
+		has_entries := b.block_instr2(.ne, check_len, b.i1_type, len, zero)
+		b.block_instr3(.br, check_len, b.void_type, has_entries, ValueID(prepare), ValueID(missing))
+	}
 	// Writers keep the index current, so a lookup normally does not write. Maps
 	// filled by a path that does not index them are indexed here, on first use.
 	indexed_len := b.block_instr1(.load, prepare, b.i64_type, b.map_state_field_ptr(prepare,
@@ -564,11 +635,12 @@ fn (mut b Builder) generate_native_map_find_body(func_id int, mode NativeMapLook
 		// The callback is known to be null. Share the direct string path
 		// and avoid another dispatch through the generic hasher for word keys.
 		byte_keys := b.m.add_block(func_id, 'map_find_hash_bytes')
-		// ARM64 stores the string-key flag independently of the key size.
+		// The native map stores the string-key flag independently of the key size.
 		// Only load the size when dispatching a byte key by width.
 		flag := b.block_instr1(.load, default, b.i8_type, b.map_has_string_keys_ptr(default, state))
-		string_key := b.block_instr2(.ne, default, b.i1_type, flag, b.m.get_or_add_const(b.i8_type, '0'))
-		b.block_instr3(.br, default, b.void_type, string_key, ValueID(hash_string), ValueID(byte_keys))
+		// Keep the string hash and the start of the probe on the fallthrough path.
+		byte_key := b.block_instr2(.eq, default, b.i1_type, flag, b.m.get_or_add_const(b.i8_type, '0'))
+		b.block_instr3(.br, default, b.void_type, byte_key, ValueID(byte_keys), ValueID(hash_string))
 		size := b.map_state_load_i64(byte_keys, state, 4)
 		generic := b.native_map_word_hashes(func_id, byte_keys, size, key, result, lookup)
 		other := b.native_map_key_hash(generic, state, key)
@@ -578,7 +650,7 @@ fn (mut b Builder) generate_native_map_find_body(func_id int, mode NativeMapLook
 	} else {
 		hash = b.native_map_key_hash(lookup, state, key)
 	}
-	// Reload the table pointer on collisions in two-argument ARM64 probes
+	// Reload the table pointer on collisions in two-argument probes
 	// that retain a dense position. This frees a saved register pair.
 	table := if tagged && mode in [.index, .get_check] { probe } else { lookup }
 	slots_ptr := b.map_state_field_ptr(table, state, 6)

@@ -115,7 +115,7 @@ fn test_incremental_feasibility_and_advisory_suggestions() ! {
 	answer := session.check(changed.obligations[1])!
 	assert answer.status == .unknown && answer.suggestion == ''
 	assert answer.counterexample.len == 1
-	loop := followup_program('fn count(n int) { mut i := 0; for i < n { i++ } }', [])!
+	loop := followup_program('fn count(n int, by int) { mut i := 0; for i < n { i += by } }', [])!
 	assert loop.obligations.any(it.candidate == "assert i <= n, 'invariant'"), loop.skipped.str()
 	div := followup_program('fn div(x int) int { return 1 / x }', [])!
 	assert div.obligations.any(it.candidate == 'assert x != 0')
@@ -183,10 +183,10 @@ fn test_incremental_rechecks_dependencies_before_cached_callers() ! {
 	dir := os.join_path(os.vtmp_dir(), 'verify_dependency_' + rand.uuid_v4())
 	defer { os.rmdir_all(dir) or {} }
 	config := SolverConfig{ executable: solver, cache_dir: dir, incremental: true }
-	caller := Obligation{ function_name: 'caller', dependencies: ['callee'], smtlib: '(set-logic QF_BV)\n(assert false)\n(check-sat)\n' }
+	caller := &Obligation{ function_name: 'caller', dependencies: ['callee'], smtlib: '(set-logic QF_BV)\n(assert false)\n(check-sat)\n' }
 	assert check(caller, config)!.status == .proved
 	assert check(caller, config)!.cached
-	bad := Obligation{ function_name: 'callee', smtlib: '(set-logic QF_BV)\n(assert true)\n(check-sat)\n' }
+	bad := &Obligation{ function_name: 'callee', smtlib: '(set-logic QF_BV)\n(assert true)\n(check-sat)\n' }
 	mut seen := &FollowupResults{}
 	check_all([bad, caller], config, 2, fn [mut seen] (answer CheckResult) {
 		seen.statuses << answer.status

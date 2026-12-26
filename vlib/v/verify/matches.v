@@ -15,12 +15,15 @@ struct MatchArm {
 	uncovered bool
 }
 
+// The largest number of arms of a `match` that is translated.
+const max_match_arms = 512
+
 fn (mut g Generator) scalar_match(node &flat.Node, wants_value bool, mut state State) !Value {
 	if g.constant_stack.len > 0 {
 		return g.failure(node, 'match inside constant initializers is unsupported')
 	}
-	if g.in_contract || node.is_mut || node.children_count < 2 || node.children_count > 65 {
-		return g.failure(node, 'unsupported scalar match (requires at most 64 arms)')
+	if g.in_contract || node.is_mut || node.children_count < 2 || node.children_count > max_match_arms + 1 {
+		return g.failure(node, 'unsupported scalar match (requires at most ${max_match_arms} arms)')
 	}
 	subject_node := g.a.child_node(node, 0)
 	if subject_node.kind == .ident && subject_node.children_count == 0 {
@@ -90,6 +93,18 @@ fn (mut g Generator) scalar_match(node &flat.Node, wants_value bool, mut state S
 				le := if subject.typ.is_unsigned() { 'bvule' } else { 'bvsle' }
 				inside := g.define('(and (${le} ${low.term} ${subject.term}) (${le} ${subject.term} ${high.term}))', .boolean)
 				guard = g.path_or(guard, inside.term)
+				continue
+			}
+			if (pattern.kind in [.index, .prefix, .infix] || g.is_wide_literal(pattern_id)
+				|| g.exceeds_type(pattern, subject.typ))
+				&& subject.typ.is_integer() && subject.enum_name == '' && !g.in_contract
+				&& !(pattern.kind == .prefix && g.a.child_node(pattern, 0).kind == .int_literal) {
+				// `ids['x']` and the like: whether the arm runs is not known.
+				if g.can_change(pattern_id) {
+					return g.failure(pattern, 'match pattern must be an integer literal atom')
+				}
+				if pattern.kind != .int_literal { g.forget_value(pattern_id, mut state)! }
+				guard = g.path_or(guard, g.fresh_scalar(g.source_text(pattern), .boolean).term)
 				continue
 			}
 			if pattern.kind in [.ident, .selector, .cast_expr] && subject.typ.is_integer()
@@ -184,6 +199,14 @@ fn (g &Generator) is_constant_pattern(id flat.NodeId) bool {
 	return node.value in g.module_constants[g.modules[g.node_source_file(node)]]
 }
 
+// exceeds_type reports whether a pattern is a literal above the values of the subject, as
+// `0xfeff` for a `u8`, which V accepts.
+fn (g &Generator) exceeds_type(pattern &flat.Node, typ Scalar) bool {
+	if pattern.kind != .int_literal || !typ.is_integer() { return false }
+	literal := g.integer_literal(pattern, false) or { return false }
+	return u64(literal.literal_integer) > g.maximum(typ)
+}
+
 fn (g &Generator) match_literal(node &flat.Node, typ Scalar) !Value {
 	if typ == .boolean && node.kind == .bool_literal && node.value in ['true', 'false'] {
 		return Value{
@@ -245,6 +268,11 @@ fn (mut g Generator) match_chain(node &flat.Node, arms []MatchArm, wants_value b
 
 // any_value_like returns an unknown value of the type of another one.
 fn (mut g Generator) any_value_like(node &flat.Node, value Value) !Value {
+	if value.slots.len > 0 {
+		mut slots := []Value{cap: value.slots.len}
+		for slot in value.slots { slots << g.any_value_like(node, slot)! }
+		return Value{ typ: .opaque, slots: slots }
+	}
 	if value.typ == .text { return g.fresh_text(g.source_text(node)) }
 	if value.typ == .record && value.interface_name == '' {
 		return g.symbolic_record(value.record_name, g.source_text(node))
@@ -286,9 +314,10 @@ fn (mut g Generator) match_arm(arm MatchArm, wants_value bool, mut state State) 
 	mut value := Value{ typ: .void }
 	if wants_value {
 		value = g.value_statements(g.a.node(arm.node), arm.body, mut state)!
-		if value.typ == .array && value.interface_name == '' && !g.in_contract
+		// A loop consumes the array directly, so join its arms like an if expression.
+		iterable := value.typ == .array && arm.node in g.loop_match_arms
+		if value.typ == .array && !iterable && value.interface_name == '' && !g.in_contract
 			&& g.constant_stack.len == 0 {
-			// Which array the match gives is not known afterwards.
 			g.escape_value(value, state)
 			value = Value{
 				typ:       .opaque
@@ -296,7 +325,8 @@ fn (mut g Generator) match_arm(arm MatchArm, wants_value bool, mut state State) 
 			}
 		}
 		leaves := value.typ == .void && state.path == 'false'
-		if !leaves && (value.typ in [.array, .dictionary, .channel, .worker, .reference, .void]
+		if !leaves && ((value.typ == .array && !iterable)
+			|| value.typ in [.dictionary, .channel, .worker, .reference, .void]
 			|| value.interface_name != '') {
 			return g.failure(g.a.node(arm.node), 'match arms must give a scalar, a string or a struct')
 		}

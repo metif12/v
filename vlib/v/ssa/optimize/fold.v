@@ -14,23 +14,26 @@ fn constant_fold(mut m ssa.Module) bool {
 				}
 				instr := m.instrs[m.values[val_id].index]
 				if instr.operands.len == 1 && (instr.op == .trunc
-					|| (instr.op in [.zext, .sext, .bitcast] && m.target.arch == 'arm64')) {
+					|| (instr.op in [.zext, .sext, .bitcast] && m.target.uses_native_ssa())) {
 					if fold_integer_cast(mut m, val_id, instr.operands[0], instr.op) {
 						changed = true
 					}
 					continue
 				}
-				// Mixed signed/unsigned comparisons select on a sign test that
-				// can become constant earlier in this pass.
-				if instr.op == .select && instr.operands.len == 3 && m.target.arch == 'arm64' {
-					cond := m.values[instr.operands[0]]
-					if cond.kind != .constant || cond.name !in ['0', '1'] {
-						continue
+				// Inlining a map constructor can expose a constant key-kind test
+				// or identical callback values on both sides of a select.
+				if instr.op == .select && instr.operands.len == 3 && m.target.uses_native_ssa() {
+					result := m.values[val_id].typ
+					if m.type_store.types[result].kind != .int_t { continue }
+					mut selected := instr.operands[1]
+					if selected != instr.operands[2] {
+						cond := m.values[instr.operands[0]]
+						if cond.kind != .constant || cond.name !in ['0', '1'] { continue }
+						typ := m.type_store.types[cond.typ]
+						if typ.kind != .int_t || typ.width != 1 { continue }
+						if cond.name == '0' { selected = instr.operands[2] }
 					}
-					typ := m.type_store.types[cond.typ]
-					selected := instr.operands[if cond.name == '1' { 1 } else { 2 }]
-					if typ.kind == .int_t && typ.width == 1 && m.values[selected].typ == cond.typ
-						&& m.values[val_id].typ == cond.typ {
+					if m.values[selected].typ == result {
 						m.replace_uses(val_id, selected)
 						changed = true
 					}
@@ -43,8 +46,8 @@ fn constant_fold(mut m ssa.Module) bool {
 				rhs := m.values[instr.operands[1]]
 
 				// Native GEP indices are byte displacements. Expose the combined
-				// field offset to ARM64's scaled load/store addressing modes.
-				if m.target.arch == 'arm64' && instr.op == .get_element_ptr && lhs.kind == .instruction
+				// field offset to native load/store addressing modes.
+				if m.target.uses_native_ssa() && instr.op == .get_element_ptr && lhs.kind == .instruction
 					&& rhs.kind == .constant {
 					parent := m.instrs[lhs.index]
 					if parent.op == .get_element_ptr && parent.operands.len == 2 {
@@ -453,7 +456,7 @@ fn branch_fold(mut m ssa.Module) bool {
 			term := m.instrs[m.values[term_val_id].index]
 			if term.op == .br && term.operands.len >= 3 {
 				cond_val := m.values[term.operands[0]]
-				if m.target.arch == 'arm64' && cond_val.kind == .instruction {
+				if m.target.uses_native_ssa() && cond_val.kind == .instruction {
 					// Branch on the original boolean. A comparison with false
 					// only changes which successor is taken.
 					cmp := m.instrs[cond_val.index]
@@ -561,7 +564,7 @@ mut:
 	undo_len int
 }
 
-// fold_dominated_branches replaces the condition of an ARM64 branch with a
+// fold_dominated_branches replaces the condition of a native branch with a
 // constant when a dominating branch already decided it: a block entered only
 // through the true edge of `br c` knows `c` is true in every block it
 // dominates (GCC's and LLVM's "dominating condition" simplification). Inlined
@@ -569,7 +572,7 @@ mut:
 // forwarding plus CSE make those conditions the same value. branch_fold then
 // turns the branch into a jump. Expects dominators for the current CFG.
 fn fold_dominated_branches(mut m ssa.Module) bool {
-	if m.target.arch != 'arm64' {
+	if !m.target.uses_native_ssa() {
 		return false
 	}
 	bool_t := m.type_store.get_int(1)

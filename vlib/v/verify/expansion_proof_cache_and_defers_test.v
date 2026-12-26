@@ -36,6 +36,51 @@ fn expect_results(program Program, failing []string) ! {
 	}
 }
 
+fn test_empty_loops_check_the_fallible_condition() ! {
+	source := "fn read(n int) !bool {
+		if n < 0 { return error('negative') }
+		return n > 0
+	}
+	fn unchecked(a []int) ! {
+		for read(a[0])! {}
+	}
+	fn propagate(n int) ! {
+		for read(n)! {}
+		assert n == 0
+		assert n > 0
+	}
+	struct Reader { mut: left int }
+	fn (mut r Reader) next() !bool {
+		if r.left < 0 { return error('negative') }
+		if r.left == 0 { return false }
+		r.left--
+		return true
+	}
+	fn drain(mut r Reader) ! {
+		r.left = 3
+		for r.next()! {}
+		assert r.left == 3
+	}
+	fn poll(n int) ?bool {
+		if n < 0 { return none }
+		return n > 0
+	}
+	fn wait_for_zero(n int) ? {
+		for poll(n)? {}
+		assert n == 0
+		assert n > 0
+	}"
+	for bits in [32, 64] {
+		program := generate_partial('empty.v', source, bits)!
+		assert program.skipped.len == 0, program.skipped.str()
+		assert program.obligations.filter(it.description.starts_with('assertion')).len == 5
+		assert program.obligations.any(it.function_name == 'unchecked'
+			&& it.description.starts_with('element index is in bounds'))
+		expect_results(program, ['unchecked: element index is in bounds', 'assert r.left == 3',
+			'assert n > 0'])!
+	}
+}
+
 fn test_conditional_loops_expand_with_jumps() ! {
 	for bits in [32, 64] {
 		program := generate_partial('loops.v', 'fn early(a u32) u32 {
@@ -413,7 +458,7 @@ if [ -f "${0%/*}/answer" ]; then read -r answer < "${0%/*}/answer"; fi
 if [ "$answer" = error ]; then printf "unsat\n(error broken)\n"; exit 1; fi
 printf "%s\n" "$answer"
 query=$2
-[ "$1" = "--lang=smt2" ] && query=$3
+[ "$1" = "--lang=smt2" ] && query=$4
 if [ "$answer" = unknown ]; then
   while IFS= read -r line; do
     case "$line" in *"get-info :reason-unknown"*) printf "(:reason-unknown resourceout)\n" ;; esac
@@ -642,13 +687,19 @@ fn test_function_defer_generation() ! {
 	assert program.obligations[0].description.starts_with('assertion:')
 }
 
-fn test_unsupported_defers_fail_closed() {
+fn test_function_wide_defer_generation() ! {
+	program := generate('defer.v', 'fn f() { defer(fn) { assert true } }', 64)!
+	assert program.functions == 1
+	assert program.obligations.len == 1
+}
+
+fn test_unsupported_defers_fail_closed() ! {
 	cases := [
-		'fn f() { defer(fn) { assert true } }',
 		'fn f() { defer { return } }',
-		'fn f() { defer { for {} } }',
-		'fn f() { return; defer { for {} } }',
+		'fn f() { return; defer { return } }',
 	]
+	// A loop without a bound verifies one arbitrary iteration, as outside of a defer.
+	assert generate('endless.v', 'fn f() { defer { for {} } }', 64)!.functions == 1
 	for source in cases {
 		_ := generate('unsupported_defer.v', source, 64) or { continue }
 		assert false, source
@@ -843,11 +894,10 @@ fn test_defer_range_expansion_shares_function_budget() ! {
 			}
 		}
 		fn good() { assert true }', bits)!
-		assert program.functions == 1
-		assert program.skipped.len == 1
-		assert program.skipped[0].function_name == 'bad'
-		assert program.skipped[0].reason.contains('expansion budget exceeded')
-		assert program.obligations.len == 1
-		assert program.obligations[0].function_name == 'good'
+		// Beyond the budget, one arbitrary iteration stands for every one.
+		assert program.functions == 2
+		assert program.skipped.len == 0
+		assert program.obligations.len == 3
+		assert program.obligations.filter(it.function_name == 'good').len == 1
 	}
 }
