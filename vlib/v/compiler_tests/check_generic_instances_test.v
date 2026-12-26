@@ -1,5 +1,6 @@
 module main
 
+import arrays
 import os
 
 // A generic function is checked with its type parameters left open, where
@@ -383,8 +384,9 @@ fn test_valid_generic_struct_methods_stay_valid() {
 // and an infinite loop terminate the same way.
 fn test_generic_noreturn_terminated_functions_stay_valid() {
 	source := "@[noreturn]\nfn die() { panic('expected') }\n\nfn fail[T]() T { die() }\n\nstruct NBox[T] {\n\tv T\n}\n\nfn (b NBox[T]) fail() T { die() }\n\nfn panic_fail[T]() T { panic('boom') }\n\nfn exit_fail[T]() T { exit(1) }\n\nfn loop_fail[T]() T { for {} }\n\nfn main() {\n\tif false { _ = fail[int]() }\n\tif false { _ = NBox[int]{}.fail() }\n\tif false { _ = panic_fail[int]() }\n\tif false { _ = exit_fail[int]() }\n\tif false { _ = loop_fail[int]() }\n\tprintln('ok')\n}\n"
-	for res in [check_program('noreturn_valid_check', source),
-		build_program_with_env('noreturn_valid_build', source, [])] {
+	check := spawn check_program('noreturn_valid_check', source)
+	build := build_program_with_env('noreturn_valid_build', source, [])
+	for res in [check.wait(), build] {
 		assert res.exit_code == 0, res.output
 		assert error_lines(res.output) == [], res.output
 	}
@@ -395,8 +397,9 @@ fn test_generic_noreturn_terminated_functions_stay_valid() {
 // as it does for the original.
 fn test_generic_closure_alias_calls_stay_valid() {
 	source := 'fn apply[T](value T) {\n\tread := fn [value] [T]() { println(value) }\n\talias := read\n\talias()\n\tread()\n}\n\nfn main() {\n\tapply(3)\n}\n'
-	for res in [check_program('closure_alias_check', source),
-		build_program_with_env('closure_alias_build', source, [])] {
+	check := spawn check_program('closure_alias_check', source)
+	build := build_program_with_env('closure_alias_build', source, [])
+	for res in [check.wait(), build] {
 		assert res.exit_code == 0, res.output
 		assert error_lines(res.output) == [], res.output
 	}
@@ -435,10 +438,17 @@ fn test_an_instance_asked_for_by_a_smartcast_receiver_is_reported() {
 		'not_is_guard':  "fn f(s Sum) string {\n\tif s !is Box[int] {\n\t\treturn ''\n\t}\n\treturn s.label()\n}\n\nfn main() {\n\tprintln(f(Sum('a')))\n}\n"
 		'closure':       "fn f(s Sum) string {\n\tif s is Box[int] {\n\t\tg := fn [s] () string {\n\t\t\treturn s.label()\n\t\t}\n\t\treturn g()\n\t}\n\treturn ''\n}\n\nfn main() {\n\tprintln(f(Sum('a')))\n}\n"
 	}
-	for name, body in bodies {
-		res := check_program('smartcast_${name}', box_with_label + body)
-		assert res.exit_code == 1, '${name}: ${res.output}'
-		assert error_lines(res.output) == ['15:13: `int` has no property `name`'], '${name}: ${res.output}'
+	// Limit concurrent compilers and report failures in fixture order.
+	for batch in arrays.chunk(bodies.keys(), 3) {
+		mut checks := []thread os.Result{}
+		for name in batch {
+			checks << spawn check_program('smartcast_${name}', box_with_label + bodies[name])
+		}
+		for i, res in checks.wait() {
+			name := batch[i]
+			assert res.exit_code == 1, '${name}: ${res.output}'
+			assert error_lines(res.output) == ['15:13: `int` has no property `name`'], '${name}: ${res.output}'
+		}
 	}
 }
 
@@ -473,10 +483,10 @@ fn test_a_global_shadowed_in_an_instance_of_a_smartcast_receiver_is_reported() {
 	os.write_file(path, "module main\n\n__global gv = 1\n\ntype Sum = Box[int] | string\n\nstruct Box[T] {\n\tv T\n}\n\nfn (b Box[T]) m() T {\n\t\$if T is int {\n\t\tgv := 3\n\t\t_ = gv\n\t}\n\treturn b.v\n}\n\nfn wrap(s Sum) int {\n\treturn match s {\n\t\tBox[int] { s.m() }\n\t\tstring { 0 }\n\t}\n}\n\nfn main() {\n\tprintln(wrap(Sum('a')))\n}\n") or {
 		panic(err)
 	}
-	check := os.exec([@VEXE, '-enable-globals', '-check', '-nocolor', path])
+	check := spawn os.exec([@VEXE, '-enable-globals', '-check', '-nocolor', path])
 	build := os.exec([@VEXE, '-enable-globals', '-nocolor', '-o', os.join_path(dir, 'program'),
 		path])
-	for res in [check, build] {
+	for res in [check.wait(), build] {
 		assert res.exit_code == 1, res.output
 		assert error_lines(res.output) == ['13:3: variable `gv` shadows a global variable'], res.output
 	}
