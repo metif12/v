@@ -606,11 +606,11 @@ fn (mut g Parser) try_read_simple_call_expression(stops []token.Token, allow_mut
 @[inline]
 fn fastc_simple_call_scalar_type(typ u32) bool {
 	if fastc_scalar_type_mask.enabled { return fastc_scalar_type_mask.contains(typ) }
-	return typ in [flat.source_type_bool, flat.source_type_char, flat.source_type_f32,
-		flat.source_type_f64, flat.source_type_i8, flat.source_type_i16, flat.source_type_i32,
-		flat.source_type_i64, flat.source_type_int, flat.source_type_isize, flat.source_type_rune,
-		flat.source_type_string, flat.source_type_u8, flat.source_type_u16, flat.source_type_u32,
-		flat.source_type_u64, flat.source_type_uint, flat.source_type_usize]
+	return typ in [flat.source_type_bool, flat.source_type_char, flat.source_type_f16b,
+		flat.source_type_f32, flat.source_type_f64, flat.source_type_i8, flat.source_type_i16,
+		flat.source_type_i32, flat.source_type_i64, flat.source_type_int, flat.source_type_isize,
+		flat.source_type_rune, flat.source_type_string, flat.source_type_u8, flat.source_type_u16,
+		flat.source_type_u32, flat.source_type_u64, flat.source_type_uint, flat.source_type_usize]
 }
 
 fn (g &Parser) simple_call_argument_is_scalar(tok token.Token, lit string, expected u32) bool {

@@ -36,6 +36,7 @@ fn (mask &FastcPrimitiveTypeMask) contains(typ u32) bool {
 const fastc_scalar_type_mask = fastc_primitive_type_mask([
 	flat.source_type_bool,
 	flat.source_type_char,
+	flat.source_type_f16b,
 	flat.source_type_f32,
 	flat.source_type_f64,
 	flat.source_type_i8,

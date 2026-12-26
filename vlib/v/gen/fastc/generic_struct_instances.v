@@ -947,8 +947,8 @@ fn fastc_struct_mono_builtin_type(name string) bool {
 		return true
 	}
 	return name in ['string', 'voidptr', 'byteptr', 'charptr', 'array', 'map', 'IError', 'Error',
-		'MessageError', 'rune', 'bool', 'f32', 'f64', 'int', 'uint', 'i8', 'i16', 'i32', 'i64',
-		'u8', 'u16', 'u32', 'u64', 'byte', 'char', 'any', 'none']
+		'MessageError', 'rune', 'bool', 'f16b', 'f32', 'f64', 'int', 'uint', 'i8', 'i16', 'i32',
+		'i64', 'u8', 'u16', 'u32', 'u64', 'byte', 'char', 'any', 'none']
 }
 
 // parse_type parses one type argument at `first`, resolving it in `ctx` and spelling it for

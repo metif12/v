@@ -2490,7 +2490,8 @@ fn fastc_map_key_value_types(typ_id u32) ?(u32, u32) {
 	syntax := flat.source_type_syntax(flat.source_type_syntax(base).c_map_payload())
 	// Retain the scalar-key priority and complete encoded composite value.
 	for key in ['string', 'rune', 'int', 'i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64',
-		'f32', 'f64', 'char', 'uint', 'isize', 'usize', 'voidptr', 'byteptr', 'charptr', 'bool'] {
+		'f16b', 'f32', 'f64', 'char', 'uint', 'isize', 'usize', 'voidptr', 'byteptr', 'charptr',
+		'bool'] {
 		key_id := flat.source_type_id(key)
 		for index, prefix in syntax.underscore_prefixes() {
 			if prefix == key_id {

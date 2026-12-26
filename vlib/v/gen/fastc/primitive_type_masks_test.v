@@ -63,11 +63,11 @@ fn test_fastc_primitive_masks_leave_caller_identity_arrays_unchanged() {
 }
 
 fn test_fastc_primitive_classifiers_match_the_supported_source_id_sets() {
-	scalar := [flat.source_type_bool, flat.source_type_char, flat.source_type_f32,
-		flat.source_type_f64, flat.source_type_i8, flat.source_type_i16, flat.source_type_i32,
-		flat.source_type_i64, flat.source_type_int, flat.source_type_isize, flat.source_type_rune,
-		flat.source_type_string, flat.source_type_u8, flat.source_type_u16, flat.source_type_u32,
-		flat.source_type_u64, flat.source_type_uint, flat.source_type_usize]
+	scalar := [flat.source_type_bool, flat.source_type_char, flat.source_type_f16b,
+		flat.source_type_f32, flat.source_type_f64, flat.source_type_i8, flat.source_type_i16,
+		flat.source_type_i32, flat.source_type_i64, flat.source_type_int, flat.source_type_isize,
+		flat.source_type_rune, flat.source_type_string, flat.source_type_u8, flat.source_type_u16,
+		flat.source_type_u32, flat.source_type_u64, flat.source_type_uint, flat.source_type_usize]
 	comparison := [flat.source_type_bool, flat.source_type_int, flat.source_type_i8,
 		flat.source_type_i16, flat.source_type_i32, flat.source_type_i64, flat.source_type_isize,
 		flat.source_type_u8, flat.source_type_u16, flat.source_type_u32, flat.source_type_u64,

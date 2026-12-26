@@ -1884,11 +1884,11 @@ const fastc_primitive_any = flat.source_type_id('any')
 
 // fastc_primitive_c_type_id maps the exact primitive spelling IDs accepted by the scanner.
 fn fastc_primitive_c_type_id(raw_type u32) ?u32 {
-	if raw_type in [flat.source_type_bool, flat.source_type_char, flat.source_type_f32,
-		flat.source_type_f64, flat.source_type_i8, flat.source_type_i16, flat.source_type_i32,
-		flat.source_type_i64, flat.source_type_int, flat.source_type_isize, flat.source_type_rune,
-		flat.source_type_string, flat.source_type_u8, flat.source_type_u16, flat.source_type_u32,
-		flat.source_type_u64, flat.source_type_usize, flat.source_type_voidptr,
+	if raw_type in [flat.source_type_bool, flat.source_type_char, flat.source_type_f16b,
+		flat.source_type_f32, flat.source_type_f64, flat.source_type_i8, flat.source_type_i16,
+		flat.source_type_i32, flat.source_type_i64, flat.source_type_int, flat.source_type_isize,
+		flat.source_type_rune, flat.source_type_string, flat.source_type_u8, flat.source_type_u16,
+		flat.source_type_u32, flat.source_type_u64, flat.source_type_usize, flat.source_type_voidptr,
 		flat.source_type_byteptr, flat.source_type_charptr, fastc_type_chan, fastc_type_array,
 		fastc_type_map, fastc_type_option, fastc_type_result] {
 		return raw_type
@@ -1950,6 +1950,7 @@ fn fastc_primitive_c_type(raw_type string) ?string {
 			}
 		}
 		4 {
+			if raw_type == 'f16b' { return 'f16b' }
 			if raw_type == 'bool' { return 'bool' }
 			if raw_type == 'char' { return 'char' }
 			if raw_type == 'rune' { return 'rune' }
