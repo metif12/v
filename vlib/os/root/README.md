@@ -13,7 +13,7 @@ import os.root
 
 r := root.open_root('/srv/app')!
 defer {
-    os.rmdir_all(r.root_path()) or {}
+	os.rmdir_all(r.root_path()) or {}
 }
 r.write_file('config/settings.txt', 'ok')!
 data := r.read_file('config/settings.txt')!
