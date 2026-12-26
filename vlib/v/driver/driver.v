@@ -62,6 +62,7 @@ $if !skip_ssa ? {
 
 $if !skip_wasm ? {
 	import v.gen.wasm as wasmgen
+	import wit
 }
 import v.gen.js as jsgen
 import v.gen.ts as tsgen
@@ -12058,12 +12059,12 @@ fn parse_memory_limit(value string) !i64 {
 }
 
 fn v_driver_option_requires_value(option string) bool {
-	return option in ['-e', '-o', '-output', '-b', '-backend', '-es', '--es', '-os', '-arch', '-target', '-platform',
-		'-compile-backend', '--compile-backend', '-d', '-define', '-gc', '-cc', '-thread-stack-size',
-		'-hot-fn', '-path', '-cov', '-coverage', '-file-list', '-message-limit', '-printfn',
-		'-generate-c-project', '-test-runner', '-run-only', '-profile-fns', '-trace-fns', '-subsystem',
-		'-exclude', '-dump-files', '-M', '-icon', '--icon', '-seticon', '--seticon', '-line-info',
-		'-raw-vsh-tmp-prefix', '-memory-limit', '--memory-limit', '-meta-limit',
+	return option in ['-e', '-o', '-output', '-b', '-backend', '-es', '--es', '-os', '-arch', '-target',
+		'-platform', '-compile-backend', '--compile-backend', '-d', '-define', '-gc', '-cc',
+		'-thread-stack-size', '-hot-fn', '-path', '-cov', '-coverage', '-file-list', '-message-limit',
+		'-printfn', '-generate-c-project', '-test-runner', '-run-only', '-profile-fns', '-trace-fns',
+		'-subsystem', '-exclude', '-dump-files', '-M', '-icon', '--icon', '-seticon', '--seticon',
+		'-line-info', '-raw-vsh-tmp-prefix', '-memory-limit', '--memory-limit', '-meta-limit',
 		'-max-generic-instances', '-std', '-c-extensions', '-cxx-std']
 }
 
@@ -12182,15 +12183,16 @@ fn v3_module_cache_refresh_args(args []string, compiler string, module_search_pa
 			i += 2
 			continue
 		}
-		if arg in ['-prod', '-no-prod-options', '-no-lto', '-no-closures', '-g', '-cg', '-cdebug', '-shared',
-			'--shared', '-selfhost', '-c99', '--c99', '-target-libc-headers', '-translated', '-O0',
-			'-O1', '-O2', '-O3', '-Os', '-Oz', '-enable-globals', '-check-overflow', '-check-casts',
-			'-force-bounds-checking', '-checked-unsafe', '-static-analysis', '-static-analysis=no',
-			'-static-analysis=yes', '-no-bounds-checking', '-nofloat', '-autofree', '-manualfree',
-			'-prealloc', '-no-prealloc', '--no-prealloc', '-no-preludes', '-silent', '-W', '-w',
-			'-N', '-Wfatal-errors', '-no-memory-limit', '--no-memory-limit', '-musl', '-glibc',
-			'-ownership', '--ownership', '-no-std', '--no-std', '-strict', '-cstrict', '-building-v',
-			'-building_v', '-strict-c', '-error-c-std-downgrade', macos_v_compat_c99_flag]
+		if arg in ['-prod', '-no-prod-options', '-no-lto', '-no-closures', '-g', '-cg', '-cdebug',
+			'-shared', '--shared', '-selfhost', '-c99', '--c99', '-target-libc-headers', '-translated',
+			'-O0', '-O1', '-O2', '-O3', '-Os', '-Oz', '-enable-globals', '-check-overflow',
+			'-check-casts', '-force-bounds-checking', '-checked-unsafe', '-static-analysis',
+			'-static-analysis=no', '-static-analysis=yes', '-no-bounds-checking', '-nofloat',
+			'-autofree', '-manualfree', '-prealloc', '-no-prealloc', '--no-prealloc', '-no-preludes',
+			'-silent', '-W', '-w', '-N', '-Wfatal-errors', '-no-memory-limit', '--no-memory-limit',
+			'-musl', '-glibc', '-ownership', '--ownership', '-no-std', '--no-std', '-strict', '-cstrict',
+			'-building-v', '-building_v', '-strict-c', '-error-c-std-downgrade',
+			macos_v_compat_c99_flag]
 			|| arg.starts_with('-std=') || arg.starts_with('-c-extensions=')
 			|| arg.starts_with('-cxx-std=') || (arg.starts_with('-d') && arg.len > 2) {
 			flags << arg
@@ -13076,6 +13078,8 @@ pub fn run(args []string) {
 	mut is_livemain := false
 	mut is_liveshared := false
 	mut hot_fn := ''
+	mut component_flag := false
+	mut wit_file_path := ''
 	mut subsystem := pref.Subsystem.auto
 	mut icon_path := ''
 	mut is_strict := false
@@ -13279,6 +13283,12 @@ pub fn run(args []string) {
 			ext_backend_command = flag.ext_backend_command
 			backend_explicit = !backend_from_project
 			i++
+		} else if args[i] == '-component' {
+			component_flag = true
+			i++
+		} else if args[i] == '-wit' && i + 1 < args.len {
+			wit_file_path = args[i + 1]
+			i += 2
 		} else if args[i] in ['-es', '--es'] && i + 1 < args.len {
 			es_version = jsgen.parse_es_version(args[i + 1]) or {
 				eprintln('invalid value for `${args[i]}`: ${args[i + 1]} (expected ${jsgen.es_version_values})')
@@ -14759,6 +14769,21 @@ pub fn run(args []string) {
 		// The executable suffix does not belong to the requested generated C path.
 		bin_file = target_bin_file
 	}
+	if backend in ['c', 'fastc'] && target.os == 'wasm32_emscripten' && !c_only {
+		// The emscripten target links through emcc, so fail here with guidance
+		// instead of a generic missing-executable error later. Emitting only C
+		// (`-o file.c`) never reaches this point, so it stays toolchain-free.
+		cc_base := os.file_name(c_compiler).to_lower()
+		if c_compiler_explicit && cc_base in ['emcc', 'emcc.bat', 'em++', 'em++.bat'] {
+			if _ := os.find_abs_path_of_executable(c_compiler) {
+			} else {
+				eprintln('error: cannot build for target `wasm32_emscripten`: C compiler `${c_compiler}` was not found.')
+				eprintln('Install the Emscripten SDK (https://emscripten.org/docs/getting_started/downloads.html) and activate it so `emcc` is on PATH,')
+				eprintln('or build a native WebAssembly module instead, which needs no Emscripten: `v -b wasm -o out.wasm input.v`.')
+				exit(1)
+			}
+		}
+	}
 	if !explicit_output && !is_shared && !is_o && backend != 'wasm' && os.is_dir(input_file) {
 		bin_file = project_executable_path(bin_file, target.os)
 	}
@@ -14919,6 +14944,19 @@ pub fn run(args []string) {
 		eprintln('fastc-phase driver.prefs ${driver_sw.elapsed().microseconds()}us')
 	}
 	prefs.target = target
+	prefs.component = component_flag
+	prefs.wit_file = wit_file_path
+	prefs.wasm_cabi = component_flag || 'wasm_cabi' in user_defines
+	if prefs.component {
+		if prefs.wit_file == '' {
+			eprintln('error: -component requires -wit <file.wit>')
+			exit(1)
+		}
+		if backend != 'wasm' {
+			eprintln('error: -component requires -b wasm')
+			exit(1)
+		}
+	}
 	prefs.output_cross_c = output_cross_c
 	prefs.thread_stack_size = if thread_stack_size_set {
 		thread_stack_size
@@ -18866,6 +18904,7 @@ pub fn run(args []string) {
 			}
 			m.release_codegen_analysis_metadata()
 			mut g := wasmgen.SSAGen.new(m)
+			g.set_wasm_cabi(prefs.wasm_cabi || prefs.component)
 			mut main_fn := config.main_fn
 			mut exports := config.exports.clone()
 			if main_fn.len == 0 {
@@ -18889,6 +18928,31 @@ pub fn run(args []string) {
 			g.write(output_file) or {
 				eprintln('error writing ${output_file}')
 				exit(1)
+			}
+			if prefs.component {
+				// Invoke WIT parser + component wrapper (native flow).
+				wit_src := os.read_file(prefs.wit_file) or {
+					eprintln('error reading wit file ${prefs.wit_file}')
+					exit(1)
+				}
+				doc := wit.parse(wit_src) or {
+					eprintln('error parsing wit file ${prefs.wit_file}: ${err}')
+					exit(1)
+				}
+				core := os.read_file(output_file) or {
+					eprintln('error reading ${output_file}')
+					exit(1)
+				}
+				// Component output path
+				comp_out := output_file.all_before_last('.wasm') + '.component.wasm'
+				// Wrap with WIT-aware canonical lifting (string params lift via
+				// memory + realloc); falls back to plain wrapping.
+				wrapped := wit.wrap_component(core.bytes(), doc, '')
+				os.write_file_array(comp_out, wrapped) or {
+					eprintln('error writing ${comp_out}')
+					exit(1)
+				}
+				eprintln('component: wrote ${comp_out}')
 			}
 			for warning in g.warnings_list() {
 				eprintln('wasm: ${warning}')
