@@ -77,6 +77,7 @@ pub fn default_pipeline(opts OptimizeOptions) []Pass {
 	passes << FoldPass{}
 	if opts.o3 {
 		passes << SccpPass{}
+		passes << SpecializePass{}
 	}
 	passes << BranchPass{}
 	if opts.mem2reg {
@@ -84,8 +85,18 @@ pub fn default_pipeline(opts OptimizeOptions) []Pass {
 		passes << DominatorsPass{}
 		passes << Mem2regPass{}
 		passes << SimplifyPhiPass{}
+		if opts.o3 {
+			passes << LoopPass{}
+			passes << SroaPass{}
+		}
 		passes << CsePass{}
+		if opts.o3 {
+			passes << GvnPass{}
+		}
 		passes << MemoryPass{}
+		if opts.o3 {
+			passes << MemoryO3Pass{}
+		}
 		passes << SimplifyPhi2Pass{}
 		if opts.o3 {
 			passes << VrangePass{}
@@ -346,15 +357,67 @@ fn (p SccpPass) run(mut m ssa.Module, mut _ctx PassContext) {
 	}
 }
 
-// JumpThreadPass redirects edges whose outcome is implied by a predecessor.
-struct JumpThreadPass {}
+// SpecializePass clones small callees for call sites with constant arguments.
+struct SpecializePass {}
 
-fn (p JumpThreadPass) label() string {
-	return 'thread_jumps'
+fn (p SpecializePass) label() string {
+	return 'specialize'
 }
 
-fn (p JumpThreadPass) run(mut m ssa.Module, mut _ctx PassContext) {
-	if thread_jumps(mut m) {
+fn (p SpecializePass) run(mut m ssa.Module, mut _ctx PassContext) {
+	if specialize_constant_args(mut m) {
+		o3_refresh(mut m)
+	}
+}
+
+// LoopPass hoists loop-invariant code and reduces invariant induction arithmetic.
+struct LoopPass {}
+
+fn (p LoopPass) label() string {
+	return 'loops'
+}
+
+fn (p LoopPass) run(mut m ssa.Module, mut _ctx PassContext) {
+	if optimize_loops(mut m) {
+		o3_refresh(mut m)
+	}
+}
+
+// SroaPass replaces scalar-accessed non-escaping aggregates with scalars.
+struct SroaPass {}
+
+fn (p SroaPass) label() string {
+	return 'sroa'
+}
+
+fn (p SroaPass) run(mut m ssa.Module, mut _ctx PassContext) {
+	if sroa(mut m) {
+		o3_refresh(mut m)
+	}
+}
+
+// GvnPass eliminates globally equivalent pure expressions.
+struct GvnPass {}
+
+fn (p GvnPass) label() string {
+	return 'gvn'
+}
+
+fn (p GvnPass) run(mut m ssa.Module, mut _ctx PassContext) {
+	if gvn_optimize(mut m) {
+		o3_refresh(mut m)
+	}
+}
+
+// MemoryO3Pass forwards loads and removes dead stores across basic blocks.
+struct MemoryO3Pass {}
+
+fn (p MemoryO3Pass) label() string {
+	return 'memory_o3'
+}
+
+fn (p MemoryO3Pass) run(mut m ssa.Module, mut _ctx PassContext) {
+	if memory_o3(mut m) {
 		o3_refresh(mut m)
 	}
 }
@@ -368,6 +431,19 @@ fn (p VrangePass) label() string {
 
 fn (p VrangePass) run(mut m ssa.Module, mut _ctx PassContext) {
 	if vrange_simplify(mut m) {
+		o3_refresh(mut m)
+	}
+}
+
+// JumpThreadPass redirects edges whose outcome is implied by a predecessor.
+struct JumpThreadPass {}
+
+fn (p JumpThreadPass) label() string {
+	return 'thread_jumps'
+}
+
+fn (p JumpThreadPass) run(mut m ssa.Module, mut _ctx PassContext) {
+	if thread_jumps(mut m) {
 		o3_refresh(mut m)
 	}
 }

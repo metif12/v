@@ -10,7 +10,7 @@ pub:
 	eliminate_phis   bool // lower phis to `assign` copies (for backends without phi)
 	verify_each_pass bool // run the structured verifier after every structural pass
 	strict_verify    bool // treat historically-noncritical verifier findings as fatal
-	o3               bool // enable O3-grade SSA passes
+	o3               bool // enable aggressive O3-grade SSA passes
 }
 
 // optimize runs the production optimization pipeline. Scalar alloca promotion
