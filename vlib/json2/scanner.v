@@ -230,26 +230,51 @@ fn (mut s Scanner) move_pos_with_newlines() {
 }
 
 fn (mut s Scanner) move_pos(include_space bool, include_newlines bool) {
-	s.pos++
-	if s.pos < s.text.len {
-		if include_newlines && s.text[s.pos] in newlines {
-			s.line++
-			s.col = 0
-			if s.text[s.pos] == `\r` && s.pos + 1 < s.text.len && s.text[s.pos + 1] == `\n` {
-				s.pos++
-			}
-			for s.pos < s.text.len && s.text[s.pos] in newlines {
-				s.move()
-			}
-		} else if include_space && s.text[s.pos] == ` ` {
-			s.pos++
+	// The original recursive walk called s.move() for every consecutive
+	// space/newline, so long whitespace runs exhausted the call stack.
+	// Keep the same position and line/column accounting with an explicit
+	// heap-allocated stack of active inner loops: 1 = newlines, 2 = spaces.
+	mut loops := []u8{cap: 8}
+	mut allow_space := include_space
+	mut allow_newlines := include_newlines
+	for {
+		s.pos++
+		if s.pos >= s.text.len {
 			s.col++
-			for s.pos < s.text.len && s.text[s.pos] == ` ` {
-				s.move()
+		} else {
+			ch := s.text[s.pos]
+			if allow_newlines && ch in newlines {
+				s.line++
+				s.col = 0
+				if ch == `\r` && s.pos + 1 < s.text.len && s.text[s.pos + 1] == `\n` {
+					s.pos++
+				}
+				loops << 1
+			} else if allow_space && ch == ` ` {
+				s.pos++
+				s.col++
+				loops << 2
 			}
 		}
-	} else {
-		s.col++
+		// Unwind finished loops; an active loop condition resumes with the
+		// same flags as s.move() (both space and newline handling enabled).
+		for loops.len > 0 {
+			last := loops[loops.len - 1]
+			cond := if last == 1 {
+				s.pos < s.text.len && s.text[s.pos] in newlines
+			} else {
+				s.pos < s.text.len && s.text[s.pos] == ` `
+			}
+			if cond {
+				allow_space = true
+				allow_newlines = true
+				break
+			}
+			loops = loops[..loops.len - 1]
+		}
+		if loops.len == 0 {
+			return
+		}
 	}
 }
 
