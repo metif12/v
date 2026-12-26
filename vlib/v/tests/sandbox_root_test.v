@@ -104,7 +104,7 @@ fn test_sandbox_root_confines_imports_and_loads() {
 	if symlinks_ok {
 		link_import := sandbox_test_run([sandbox_flag + sandbox, sandbox_flag + vlib,
 			main_symlink_import])
-		sandbox_assert_error(link_import, 'import `secret`', 'symlink directory import')
+		sandbox_assert_error(link_import, 'import directory', 'symlink directory import')
 		assert link_import.output.contains(outside), 'symlink directory import did not name resolved target: ${link_import.output}'
 		assert link_import.output.contains(sandbox), 'symlink directory import did not name root: ${link_import.output}'
 		link_embed := sandbox_test_run([sandbox_flag + sandbox, sandbox_flag + vlib, main_symlink_file])
