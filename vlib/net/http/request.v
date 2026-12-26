@@ -5,6 +5,7 @@ module http
 
 import io
 import net
+import net.http.chunked
 import net.urllib
 import rand
 import strings
@@ -1551,7 +1552,11 @@ pub fn parse_request_str(s string) !Request {
 	mut request := parse_request_head_str(s)!
 	body_pos := s.index_(headers_body_boundary)
 	if body_pos != -1 {
-		request.data = s[body_pos + headers_body_boundary.len..]
+		mut body := s[body_pos + headers_body_boundary.len..]
+		if has_header_token(request.header.get(.transfer_encoding) or { '' }, 'chunked') {
+			body = chunked.decode(body)!
+		}
+		request.data = body
 	}
 	return request
 }

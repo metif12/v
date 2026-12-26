@@ -1,5 +1,6 @@
 module html
 
+import encoding.html as ehtml
 import os
 import strings
 
@@ -130,9 +131,10 @@ fn (mut parser Parser) generate_tag() {
 
 fn (mut parser Parser) set_attribute_value(value string) {
 	name := parser.lexical_attributes.current_tag.last_attribute
-	parser.lexical_attributes.current_tag.attributes[name] = value
+	decoded := ehtml.unescape(value, all: true)
+	parser.lexical_attributes.current_tag.attributes[name] = decoded
 	if name == 'class' {
-		for class_name in value.split_any('\t\r\n \f') {
+		for class_name in decoded.split_any('\t\r\n \f') {
 			if class_name != '' {
 				parser.lexical_attributes.current_tag.class_set.add(class_name)
 			}
